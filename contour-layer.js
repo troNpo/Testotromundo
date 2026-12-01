@@ -1,11 +1,48 @@
 // ==========================================
 // CONTOUR-LAYER.JS - Curvas de nivel dinámicas en tiempo real (Mapterhorn DEM + maplibre-contour)
 // ==========================================
+// ------------------------------------------------------------------
+// GUÍA DE MANTENIMIENTO (resumen del archivo)
+//
+// Este archivo genera y gestiona en el navegador las curvas de nivel vectoriales
+// a partir de teselas de elevación DEM (Mapterhorn, codificación Terrarium) usando
+// la librería 'maplibre-contour'.
+//
+// Flujo de funcionamiento:
+//   1. Al cargar el DOM (init), recupera el estado y preferencias guardadas en localStorage.
+//   2. Comprueba si 'window.mlcontour' ya existe; si no, carga el script desde CDN.
+//   3. Inyecta una tarjeta plegable ('otromundo-contour-card') dentro del panel lateral
+//      de mapas base ('#side-panel-maps .side-drawer-body').
+//   4. Espera a que 'window.map' esté listo (setupMapListeners), registra el protocolo
+//      DEM en MapLibre y vuelve a aplicar las capas cada vez que cambia el estilo base ('style.load').
+//
+// Dependencias externas:
+//   - maplibregl / window.map: librería MapLibre GL e instancia global del mapa (creada en app-planner.js).
+//   - window.mlcontour: librería 'maplibre-contour@0.0.5' (cargada dinámicamente desde unpkg).
+//   - window.RoutePlanner.showToast (opcional): muestra avisos breves en el banner superior.
+//   - HTML (index.html): contenedor '#side-panel-maps .side-drawer-body' y clases CSS de interruptores
+//     ('.switch', '.slider-round').
+//   - Icono: ui-icons/fi-rr-mountains.svg.
+//
+// Almacenamiento local (localStorage):
+//   - otromundo_contour_enabled ... 'true' / 'false' (si la capa estaba activada).
+//   - otromundo_contour_settings .. JSON con { minorStep, majorStep, color, opacity, showLabels }.
+//
+// Puntos críticos / parámetros ajustables:
+//   - Fuente DEM: 'https://tiles.mapterhorn.com/{z}/{x}/{y}.webp' con maxzoom 14 y encoding 'terrarium'
+//     en setupMapListeners().
+//   - Umbrales de equidistancia por zoom ('thresholds') en applyContourLayers().
+//   - Orden de capas: getBeforeLayerId() inserta las curvas siempre por debajo de la ruta planificada
+//     (capas 'inactive-alt-*', 'active-segment-*', 'planned-route-arrows' y 'cursor-helper-layer').
+// ------------------------------------------------------------------
 
 const ContourLayerManager = {
+    // ESTADO Y CONFIGURACIÓN POR DEFECTO:
+    //   isEnabled . si las curvas de nivel están activas en el mapa.
+    //   demSource . instancia de mlcontour.DemSource que convierte teselas DEM a teselas vectoriales.
+    //   settings .. preferencias visuales y métricas persistidas en localStorage.
     isEnabled: false,
     demSource: null,
-    demUrlTemplate: "https://tiles.mapterhorn.com/{z}/{x}/{y}.webp",
     settings: {
         minorStep: 20,      // Equidistancia curvas normales (m)
         majorStep: 100,     // Equidistancia curvas maestras (m)
@@ -14,73 +51,16 @@ const ContourLayerManager = {
         showLabels: true    // Etiquetas de cota en curvas maestras
     },
 
+    // ------------------------------------------------------------------
+    // SECCIÓN A: Arranque, persistencia y carga de librería
+    // ------------------------------------------------------------------
+    // init(): punto de entrada. Carga preferencias guardadas y asegura la disponibilidad de maplibre-contour.
     init() {
         this.loadSavedSettings();
         this.ensureLibraryAndStart();
     },
 
-    // Construye o recupera el DemSource de Mapterhorn para maplibre-contour
-    getOrCreateDemSource(mapObj) {
-        if (!window.mlcontour) return null;
-
-        if (!this.demSource) {
-            const demUrl = this.getMapterhornDemUrl(mapObj);
-            this.demSource = new window.mlcontour.DemSource({
-                url: demUrl,
-                encoding: "terrarium",
-                maxzoom: 14,
-                worker: true,
-                cacheSize: 100,
-                timeoutMs: 10000
-            });
-            this.demSource.setupMaplibre(maplibregl);
-        }
-
-        return this.demSource;
-    },
-
-    // Genera la URL de protocolo contour:// según la equidistancia configurada
-    getContourTileUrl() {
-        if (!this.demSource) return null;
-
-        return this.demSource.contourProtocolUrl({
-            multiplier: 1,
-            thresholds: {
-                11: [this.settings.majorStep, this.settings.majorStep * 5],
-                12: [this.settings.minorStep * 2, this.settings.majorStep],
-                13: [this.settings.minorStep, this.settings.majorStep],
-                15: [this.settings.minorStep, this.settings.majorStep]
-            },
-            contourLayer: "contours",
-            elevationKey: "ele",
-            levelKey: "level"
-        });
-    },
-
-    // Registra el protocolo y expone la URL actual para la superposición JS
-    registerGlobalContourSource(mapObj) {
-        const dem = this.getOrCreateDemSource(mapObj);
-        if (!dem) return null;
-
-        const contourTileUrl = this.getContourTileUrl();
-        window.OTROMUNDO_CONTOUR_TILE_URL = contourTileUrl;
-        return contourTileUrl;
-    },
-
-    // Aplica o limpia la superposición de curvas según el estado del interruptor en la UI
-    syncWithStyle(mapObj) {
-        if (!mapObj) return;
-
-        const tileUrl = this.registerGlobalContourSource(mapObj);
-        if (!tileUrl) return;
-
-        if (this.isEnabled) {
-            this.applyContourLayers();
-        } else {
-            this.removeContourLayers();
-        }
-    },
-
+    // Recupera de localStorage si la capa estaba activa y mezcla las preferencias guardadas con las por defecto.
     loadSavedSettings() {
         try {
             const savedEnabled = localStorage.getItem("otromundo_contour_enabled");
@@ -97,7 +77,8 @@ const ContourLayerManager = {
         }
     },
 
-    // Calcula el color de halo/fondo con contraste automático (YIQ) según el color de las curvas
+    // Calcula el color de halo/fondo con contraste automático (YIQ) según el color de las curvas.
+    // Si el color elegido es oscuro (YIQ < 115), usa halo blanco; si es claro, halo oscuro (#121214).
     getContrastHaloColor(hexColor) {
         if (!hexColor || !hexColor.startsWith("#")) return "#121214";
         let hex = hexColor.slice(1);
@@ -111,6 +92,7 @@ const ContourLayerManager = {
         return yiq < 115 ? "#ffffff" : "#121214";
     },
 
+    // Guarda el estado actual y los ajustes en localStorage.
     saveSettings() {
         try {
             localStorage.setItem("otromundo_contour_settings", JSON.stringify(this.settings));
@@ -118,6 +100,7 @@ const ContourLayerManager = {
         } catch (e) {}
     },
 
+    // Comprueba si 'window.mlcontour' ya está cargado; si no, inyecta el script desde CDN y arranca al cargarse.
     ensureLibraryAndStart() {
         if (window.mlcontour) {
             this.setupManager();
@@ -132,14 +115,20 @@ const ContourLayerManager = {
         document.head.appendChild(script);
     },
 
+    // Inicializa la tarjeta de controles en el panel lateral y los listeners del mapa.
     setupManager() {
         this.injectUIControls();
         this.setupMapListeners();
     },
 
+    // ------------------------------------------------------------------
+    // SECCIÓN B: Interfaz de usuario (panel lateral de mapas)
+    // ------------------------------------------------------------------
     // ==========================================
     // 1. INYECTAR TARJETA + DESPLEGABLE EN PANEL MAPAS BASE
     // ==========================================
+    // Crea la tarjeta 'otromundo-contour-card' al final del cuerpo de '#side-panel-maps'
+    // con interruptor de activación, selector de equidistancia, paleta de colores, opacidad y cotas.
     injectUIControls() {
         const mapsDrawerBody = document.querySelector("#side-panel-maps .side-drawer-body");
         if (!mapsDrawerBody || document.getElementById("otromundo-contour-card")) return;
@@ -168,7 +157,7 @@ const ContourLayerManager = {
                     </div>
                     <div style="display: flex; flex-direction: column; gap: 2px;">
                         <span style="font-size: 0.88rem; font-weight: bold; color: #fff;">Curvas de Nivel</span>
-                        <span style="font-size: 0.72rem; color: #aaa;">Superposición DEM en cualquier mapa</span>
+                        <span style="font-size: 0.72rem; color: #aaa;">Relieve topográfico vectorial</span>
                     </div>
                 </div>
 
@@ -200,14 +189,12 @@ const ContourLayerManager = {
                 <!-- Color de las curvas -->
                 <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
                     <span style="font-size: 0.78rem; color: #ccc;">Color de trazado:</span>
-                    <div style="display: flex; align-items: center; gap: 5px; flex-wrap: wrap; justify-content: flex-end;">
-                        <button type="button" class="contour-color-preset" data-color="#b85d19" title="Siena IGN Topográfico" style="width: 19px; height: 19px; border-radius: 50%; background: #b85d19; border: 1.5px solid rgba(255,255,255,0.5); cursor: pointer; padding: 0;"></button>
-                        <button type="button" class="contour-color-preset" data-color="#c68b2c" title="Ocre Alpino" style="width: 19px; height: 19px; border-radius: 50%; background: #c68b2c; border: 1.5px solid rgba(255,255,255,0.5); cursor: pointer; padding: 0;"></button>
-                        <button type="button" class="contour-color-preset" data-color="#4e342e" title="Marrón Tierra" style="width: 19px; height: 19px; border-radius: 50%; background: #4e342e; border: 1.5px solid rgba(255,255,255,0.5); cursor: pointer; padding: 0;"></button>
-                        <button type="button" class="contour-color-preset" data-color="#2e7d6b" title="Verde Bosque / Valle" style="width: 19px; height: 19px; border-radius: 50%; background: #2e7d6b; border: 1.5px solid rgba(255,255,255,0.5); cursor: pointer; padding: 0;"></button>
-                        <button type="button" class="contour-color-preset" data-color="#00b8d4" title="Azul Glaciar / Cota" style="width: 19px; height: 19px; border-radius: 50%; background: #00b8d4; border: 1.5px solid rgba(255,255,255,0.5); cursor: pointer; padding: 0;"></button>
-                        <button type="button" class="contour-color-preset" data-color="#ffffff" title="Blanco (Satélite / Nieve)" style="width: 19px; height: 19px; border-radius: 50%; background: #ffffff; border: 1.5px solid rgba(255,255,255,0.5); cursor: pointer; padding: 0;"></button>
-                        <input type="color" id="contour-color-picker" value="${this.settings.color}" title="Color personalizado" style="width: 22px; height: 22px; border: none; background: transparent; cursor: pointer; padding: 0;">
+                    <div style="display: flex; align-items: center; gap: 6px;">
+                        <button type="button" class="contour-color-preset" data-color="#d97724" title="Siena Topográfico" style="width: 20px; height: 20px; border-radius: 50%; background: #d97724; border: 2px solid #fff; cursor: pointer; padding: 0;"></button>
+                        <button type="button" class="contour-color-preset" data-color="#00e5ff" title="Cian OtroMundo" style="width: 20px; height: 20px; border-radius: 50%; background: #00e5ff; border: 1.5px solid rgba(255,255,255,0.4); cursor: pointer; padding: 0;"></button>
+                        <button type="button" class="contour-color-preset" data-color="#ffffff" title="Blanco (Ideal Satélite)" style="width: 20px; height: 20px; border-radius: 50%; background: #ffffff; border: 1.5px solid rgba(255,255,255,0.4); cursor: pointer; padding: 0;"></button>
+                        <button type="button" class="contour-color-preset" data-color="#3e2723" title="Marrón Oscuro" style="width: 20px; height: 20px; border-radius: 50%; background: #3e2723; border: 1.5px solid rgba(255,255,255,0.4); cursor: pointer; padding: 0;"></button>
+                        <input type="color" id="contour-color-picker" value="${this.settings.color}" title="Color personalizado" style="width: 24px; height: 24px; border: none; background: transparent; cursor: pointer; padding: 0;">
                     </div>
                 </div>
 
@@ -229,6 +216,7 @@ const ContourLayerManager = {
 
         mapsDrawerBody.appendChild(card);
 
+        // Referencias a los controles recién inyectados
         const checkbox = document.getElementById("toggle-contour-layer");
         const toggleRow = document.getElementById("contour-toggle-row");
         const settingsBtn = document.getElementById("btn-toggle-contour-settings");
@@ -240,6 +228,7 @@ const ContourLayerManager = {
         const labelsCheckbox = document.getElementById("contour-labels-checkbox");
         const labelsRow = document.getElementById("contour-labels-row");
 
+        // Control de despliegue del panel de ajustes (flecha ▾ rota 180° al abrir)
         let isDrawerExpanded = this.isEnabled;
         if (settingsBtn) settingsBtn.style.transform = isDrawerExpanded ? "rotate(180deg)" : "rotate(0deg)";
 
@@ -254,6 +243,7 @@ const ContourLayerManager = {
             toggleSettingsDrawer();
         });
 
+        // Activa o desactiva las capas en el mapa y guarda el nuevo estado
         const handleActivationChange = (newState) => {
             this.isEnabled = newState;
             if (checkbox) checkbox.checked = this.isEnabled;
@@ -275,6 +265,7 @@ const ContourLayerManager = {
             handleActivationChange(e.target.checked);
         });
 
+        // Cambio de equidistancia: obliga a regenerar la fuente vectorial ('applyContourLayers')
         intervalSelect?.addEventListener("change", (e) => {
             const [minor, major] = e.target.value.split("-").map(Number);
             this.settings.minorStep = minor;
@@ -283,25 +274,21 @@ const ContourLayerManager = {
             if (this.isEnabled) this.applyContourLayers();
         });
 
+        // Botones rápidos de color predefinido (actualizan solo propiedades de pintura sin regenerar teselas)
         card.querySelectorAll(".contour-color-preset").forEach(btn => {
             btn.addEventListener("click", (e) => {
                 e.stopPropagation();
                 const chosenColor = btn.dataset.color;
                 this.settings.color = chosenColor;
                 if (colorPicker) colorPicker.value = chosenColor;
-                card.querySelectorAll(".contour-color-preset").forEach(b => {
-                    b.style.border = b === btn ? "2px solid #00e5ff" : "1.5px solid rgba(255,255,255,0.5)";
-                });
                 this.saveSettings();
                 if (this.isEnabled) this.updatePaintProperties();
             });
         });
 
+        // Selector libre de color y deslizador de opacidad (actualización en vivo)
         colorPicker?.addEventListener("input", (e) => {
             this.settings.color = e.target.value;
-            card.querySelectorAll(".contour-color-preset").forEach(b => {
-                b.style.border = "1.5px solid rgba(255,255,255,0.5)";
-            });
             this.saveSettings();
             if (this.isEnabled) this.updatePaintProperties();
         });
@@ -313,6 +300,7 @@ const ContourLayerManager = {
             if (this.isEnabled) this.updatePaintProperties();
         });
 
+        // Interruptor de visibilidad de etiquetas numéricas de cota
         labelsRow?.addEventListener("click", (e) => {
             if (e.target !== labelsCheckbox && labelsCheckbox) {
                 labelsCheckbox.checked = !labelsCheckbox.checked;
@@ -323,28 +311,14 @@ const ContourLayerManager = {
         });
     },
 
+    // ------------------------------------------------------------------
+    // SECCIÓN C: Protocolo DEM, capas vectoriales y actualización de estilos
+    // ------------------------------------------------------------------
     // ==========================================
-    // 2. RESOLVER FUENTE MAPTERHORN DEM DEL ESTILO O DEL PROYECTO
+    // 2. GESTIÓN DE CAPAS EN MAPLIBRE GL JS
     // ==========================================
-    getMapterhornDemUrl(mapObj) {
-        const sources = mapObj?.getStyle?.()?.sources || {};
-        for (const srcDef of Object.values(sources)) {
-            if (!srcDef) continue;
-            const tiles = Array.isArray(srcDef.tiles) ? srcDef.tiles : [];
-            const mapterhornTile = tiles.find(u => typeof u === "string" && u.includes("tiles.mapterhorn.com"));
-            if (mapterhornTile) {
-                return mapterhornTile;
-            }
-            if (typeof srcDef.url === "string" && srcDef.url.includes("tiles.mapterhorn.com")) {
-                return srcDef.url;
-            }
-        }
-        return this.demUrlTemplate;
-    },
-
-    // ==========================================
-    // 3. GESTIÓN DE CAPAS EN MAPLIBRE GL JS
-    // ==========================================
+    // Espera a que exista 'window.map' (polling cada 150 ms), registra el protocolo DEM en MapLibre
+    // y vuelve a inyectar las curvas tras cada cambio de estilo base ('style.load', retardo 220 ms).
     setupMapListeners() {
         const waitForMap = setInterval(() => {
             const mapObj = window.map;
@@ -352,26 +326,41 @@ const ContourLayerManager = {
                 clearInterval(waitForMap);
 
                 const initDemProtocol = () => {
-                    this.syncWithStyle(mapObj);
+                    if (!this.demSource && window.mlcontour) {
+                        this.demSource = new window.mlcontour.DemSource({
+                            url: "https://tiles.mapterhorn.com/{z}/{x}/{y}.webp",
+                            encoding: "terrarium",
+                            maxzoom: 14,
+                            worker: true,
+                            cacheSize: 100,
+                            timeoutMs: 10000
+                        });
+                        this.demSource.setupMaplibre(maplibregl);
+                    }
                 };
 
-                if (mapObj.isStyleLoaded()) {
-                    initDemProtocol();
+                initDemProtocol();
+
+                if (mapObj.isStyleLoaded() && this.isEnabled) {
+                    this.applyContourLayers();
                 }
 
                 mapObj.on("style.load", () => {
-                    this.demSource = null;
-                    setTimeout(() => initDemProtocol(), 220);
+                    initDemProtocol();
+                    if (this.isEnabled) {
+                        setTimeout(() => this.applyContourLayers(), 220);
+                    }
                 });
             }
         }, 150);
     },
 
+    // Busca la primera capa de ruta planificada o línea de cursor para insertar las curvas justo debajo
+    // y evitar que tapen el trazado del usuario. Devuelve undefined si aún no hay capas de ruta.
     getBeforeLayerId(mapObj) {
         const layers = mapObj.getStyle()?.layers || [];
         for (const layer of layers) {
             if (
-                layer.id === "otromundo-imported-track-ref-layer" ||
                 layer.id.startsWith("inactive-alt-") ||
                 layer.id.startsWith("active-segment-") ||
                 layer.id === "planned-route-arrows" ||
@@ -383,14 +372,30 @@ const ContourLayerManager = {
         return undefined;
     },
 
+    // Crea la fuente vectorial 'otromundo-contour-source' y añade las 3 capas al mapa:
+    //   1. 'otromundo-contour-minor': curvas normales (level == 0), más finas y semitransparentes.
+    //   2. 'otromundo-contour-major': curvas maestras (level == 1), más gruesas.
+    //   3. 'otromundo-contour-labels': etiquetas de altitud en metros sobre curvas maestras.
+    // Si el estilo base no define 'glyphs' (p. ej. mapas raster puros), asigna los glyphs públicos de MapLibre
+    // para que las etiquetas de cota puedan renderizarse sin error.
     applyContourLayers() {
         const mapObj = window.map;
-        if (!mapObj) return;
-
-        const tileUrl = this.registerGlobalContourSource(mapObj);
-        if (!tileUrl) return;
+        if (!mapObj || !this.demSource) return;
 
         this.removeContourLayers();
+
+        const tileUrl = this.demSource.contourProtocolUrl({
+            multiplier: 1,
+            thresholds: {
+                11: [this.settings.majorStep, this.settings.majorStep * 5],
+                12: [this.settings.minorStep * 2, this.settings.majorStep],
+                13: [this.settings.minorStep, this.settings.majorStep],
+                15: [this.settings.minorStep, this.settings.majorStep]
+            },
+            contourLayer: "contours",
+            elevationKey: "ele",
+            levelKey: "level"
+        });
 
         mapObj.addSource("otromundo-contour-source", {
             type: "vector",
@@ -399,8 +404,6 @@ const ContourLayerManager = {
         });
 
         const beforeId = this.getBeforeLayerId(mapObj);
-        const haloColor = this.getContrastHaloColor(this.settings.color);
-        const styleFonts = mapObj.getStyle()?.glyphs ? ["Stadia Semibold"] : ["Open Sans Regular", "Arial Unicode MS Regular"];
 
         mapObj.addLayer(
             {
@@ -408,16 +411,11 @@ const ContourLayerManager = {
                 type: "line",
                 source: "otromundo-contour-source",
                 "source-layer": "contours",
-                minzoom: 11,
                 filter: ["==", ["get", "level"], 0],
-                layout: {
-                    "line-join": "round",
-                    "line-cap": "round"
-                },
                 paint: {
                     "line-color": this.settings.color,
-                    "line-width": ["interpolate", ["linear"], ["zoom"], 11, 0.5, 14, 1.0],
-                    "line-opacity": this.settings.opacity * 0.7
+                    "line-width": ["interpolate", ["linear"], ["zoom"], 11, 0.5, 15, 1.0],
+                    "line-opacity": this.settings.opacity * 0.65
                 }
             },
             beforeId
@@ -429,81 +427,95 @@ const ContourLayerManager = {
                 type: "line",
                 source: "otromundo-contour-source",
                 "source-layer": "contours",
-                minzoom: 11,
                 filter: ["==", ["get", "level"], 1],
-                layout: {
-                    "line-join": "round",
-                    "line-cap": "round"
-                },
                 paint: {
                     "line-color": this.settings.color,
-                    "line-width": ["interpolate", ["linear"], ["zoom"], 11, 1.1, 14, 2.0],
+                    "line-width": ["interpolate", ["linear"], ["zoom"], 11, 1.1, 15, 2.0],
                     "line-opacity": this.settings.opacity
                 }
             },
             beforeId
         );
 
+        // Asegura fuente tipográfica (glyphs) compatible con el estilo activo (vectorial o raster)
+        const currentStyle = mapObj.getStyle();
+        if (!currentStyle.glyphs) {
+            mapObj.setGlyphs("https://demotiles.maplibre.org/font/{fontstack}/{range}.pbf");
+        }
+
+        let resolvedFont = ["Noto Sans Regular"];
+        const existingSymbolLayer = (currentStyle.layers || []).find(
+            l => l.type === "symbol" && l.layout && Array.isArray(l.layout["text-font"])
+        );
+        if (existingSymbolLayer && currentStyle.glyphs) {
+            resolvedFont = existingSymbolLayer.layout["text-font"];
+        }
+
         mapObj.addLayer(
             {
-                id: "otromundo-contour-label",
+                id: "otromundo-contour-labels",
                 type: "symbol",
                 source: "otromundo-contour-source",
                 "source-layer": "contours",
-                minzoom: 12.5,
                 filter: ["==", ["get", "level"], 1],
                 layout: {
-                    visibility: this.settings.showLabels ? "visible" : "none",
+                    "visibility": this.settings.showLabels ? "visible" : "none",
                     "symbol-placement": "line",
-                    "symbol-spacing": 350,
+                    "symbol-spacing": 110,
+                    "text-max-angle": 65,
                     "text-field": ["concat", ["to-string", ["get", "ele"]], " m"],
-                    "text-font": styleFonts,
-                    "text-size": 10.5
+                    "text-font": resolvedFont,
+                    "text-size": ["interpolate", ["linear"], ["zoom"], 11, 10, 15, 12.5],
+                    "text-padding": 1
                 },
                 paint: {
                     "text-color": this.settings.color,
-                    "text-halo-color": haloColor,
-                    "text-halo-width": 1.5
+                    "text-halo-color": this.getContrastHaloColor(this.settings.color),
+                    "text-halo-width": 2.2,
+                    "text-opacity": this.settings.opacity
                 }
             },
             beforeId
         );
     },
 
+    // Actualiza en tiempo real color, halo y opacidad de las 3 capas sin recargar las teselas.
     updatePaintProperties() {
         const mapObj = window.map;
         if (!mapObj) return;
-        const haloColor = this.getContrastHaloColor(this.settings.color);
 
         if (mapObj.getLayer("otromundo-contour-minor")) {
             mapObj.setPaintProperty("otromundo-contour-minor", "line-color", this.settings.color);
-            mapObj.setPaintProperty("otromundo-contour-minor", "line-opacity", this.settings.opacity * 0.7);
+            mapObj.setPaintProperty("otromundo-contour-minor", "line-opacity", this.settings.opacity * 0.65);
         }
         if (mapObj.getLayer("otromundo-contour-major")) {
             mapObj.setPaintProperty("otromundo-contour-major", "line-color", this.settings.color);
             mapObj.setPaintProperty("otromundo-contour-major", "line-opacity", this.settings.opacity);
         }
-        if (mapObj.getLayer("otromundo-contour-label")) {
-            mapObj.setPaintProperty("otromundo-contour-label", "text-color", this.settings.color);
-            mapObj.setPaintProperty("otromundo-contour-label", "text-halo-color", haloColor);
+        if (mapObj.getLayer("otromundo-contour-labels")) {
+            mapObj.setPaintProperty("otromundo-contour-labels", "text-color", this.settings.color);
+            mapObj.setPaintProperty("otromundo-contour-labels", "text-halo-color", this.getContrastHaloColor(this.settings.color));
+            mapObj.setPaintProperty("otromundo-contour-labels", "text-opacity", this.settings.opacity);
         }
     },
 
+    // Muestra u oculta únicamente las etiquetas numéricas de altitud ('otromundo-contour-labels').
     updateLabelsVisibility() {
         const mapObj = window.map;
-        if (!mapObj || !mapObj.getLayer("otromundo-contour-label")) return;
+        if (!mapObj || !mapObj.getLayer("otromundo-contour-labels")) return;
         mapObj.setLayoutProperty(
-            "otromundo-contour-label",
+            "otromundo-contour-labels",
             "visibility",
             this.settings.showLabels ? "visible" : "none"
         );
     },
 
+    // Elimina las 3 capas y la fuente vectorial de curvas de nivel del mapa.
     removeContourLayers() {
         const mapObj = window.map;
         if (!mapObj) return;
         try {
-            if (mapObj.getLayer("otromundo-contour-label")) mapObj.removeLayer("otromundo-contour-label");
+            if (mapObj.getLayer("otromundo-contour-labels")) mapObj.removeLayer("otromundo-contour-labels");
             if (mapObj.getLayer("otromundo-contour-major")) mapObj.removeLayer("otromundo-contour-major");
             if (mapObj.getLayer("otromundo-contour-minor")) mapObj.removeLayer("otromundo-contour-minor");
             if (mapObj.getSource("otromundo-contour-source")) mapObj.removeSource("otromundo-contour-source");
@@ -511,6 +523,7 @@ const ContourLayerManager = {
     }
 };
 
+// Se expone globalmente y se inicializa cuando el DOM esté listo.
 window.ContourLayerManager = ContourLayerManager;
 if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => ContourLayerManager.init());

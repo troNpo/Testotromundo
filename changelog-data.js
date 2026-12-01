@@ -1,7 +1,67 @@
 window.PLANNER_CHANGELOG_DATA = {
-    "version": "V1.3.3",
+    "version": "V1.5",
     "title": "Novedades en OtroMundo",
     "sections": [
+        {
+            "isHeader": true,
+            "title": "V1.5 (30/11/26) - Novedades",
+            "icon": "ui-icons/fi-rr-star.svg"
+        },
+        {
+            "title": "POIs integrables en el trazado de la ruta",
+            "desc": "Posibilidad de incluir cualquier Punto de Interés como punto de paso activo en la ruta (desde su ficha o con acceso rápido en la lista), conservando su icono personalizado en el mapa con indicador numérico de orden.",
+            "icon": "ui-icons/fi-rr-route.svg"
+        },
+        {
+            "title": "Creación rápida de POIs por coordenadas, enlace geo: y Nominatim",
+            "desc": "Nueva tarjeta unificada en la pestaña POIs para añadir puntos desde la diana central, pegando coordenadas decimales o URIs geo:, o buscando lugares directamente mediante el buscador Nominatim.",
+            "icon": "ui-icons/fi-rr-map-marker-plus.svg"
+        },
+        {
+            "title": "Catálogo de iconos de dirección, giros y glorietas",
+            "desc": "Nueva pestaña Dirección / Giros con 26 iconos de señalización (giros, desvíos, bifurcaciones y las 7 salidas de glorieta) para señalizar maniobras clave sobre el mapa y en exportación.",
+            "icon": "ui-icons/fi-rr-map.svg"
+        },
+        {
+            "title": "Ampliación de perfiles de planificación",
+            "desc": "Incorporación de nuevos perfiles de enrutamiento para adaptar con mayor precisión el cálculo de trazados según la actividad y el terreno.",
+            "icon": "ui-icons/fi-rr-user-roadmap.svg"
+        },
+        {
+            "isHeader": true,
+            "title": "V1.4.1 (29/11/26) - Mejoras",
+            "icon": "ui-icons/fi-rr-tools.svg"
+        },
+        {
+            "title": "Ajuste automático al camino y aviso visual de puntos",
+            "desc": "Ajuste automático de puntos al camino más cercano en un radio de 25 metros  (excepto en tramos Punto a punto), con aviso en el banner y borde naranja en marcadores que queden fuera de rango.",
+            "icon": "ui-icons/fi-rr-route.svg"
+        },
+        {
+            "isHeader": true,
+            "title": "V1.4 (27/11/26) - Novedades",
+            "icon": "ui-icons/fi-rr-star.svg"
+        },
+        {
+            "title": "Pestaña Acciones en Gestión de Ruta",
+            "desc": "Nueva pestaña Acciones con Viaje de ida y vuelta (mismo camino o final a principio), invertir sentido de la ruta, ocultar puntos intermedios y eliminar puntos intermedios conservando el trazado.",
+            "icon": "ui-icons/fi-rr-route.svg"
+        },
+        {
+            "title": "Indicadores de giro en exportación",
+            "desc": "Opción para incluir indicadores de dirección de BRouter en GPX y KML",
+            "icon": "ui-icons/fi-rr-file-download.svg"
+        },
+        {
+            "isHeader": true,
+            "title": "V1.4 - Corrección de Errores",
+            "icon": "ui-icons/fi-rr-bug.svg"
+        },
+        {
+            "title": "Conmutación de rutas alternativas",
+            "desc": "Corregido el fallo al alternar entre rutas alternativas que provocaba inconsistencias al cambiar de ruta activa.",
+            "icon": "ui-icons/fi-rr-route.svg"
+        },
         {
             "isHeader": true,
             "title": "V1.3.3 (25/11/26) - Novedades",
@@ -18,15 +78,25 @@ window.PLANNER_CHANGELOG_DATA = {
             "icon": "ui-icons/fi-rr-mountains.svg"
         },
         {
-    "isHeader": true,
-    "title": "V1.3.3 - Mejoras",
-    "icon": "ui-icons/fi-rr-tools.svg"
-},
-{
-    "title": "Etiquetas dd rutas",
-    "desc": "Se añaden las etiquetas de rutas de senderismo a los senderos registrados .",
-    "icon": "ui-icons/fi-rr-map.svg"
-},
+            "isHeader": true,
+            "title": "V1.3.3 - Mejoras",
+            "icon": "ui-icons/fi-rr-tools.svg"
+        },
+        {
+            "title": "OtroMundo,Etiquetas de rutas",
+            "desc": "Se añaden las etiquetas de rutas de senderismo a los senderos registrados para  estilo OtroMundo .",
+            "icon": "ui-icons/fi-rr-map.svg"
+        },
+        {
+            "title": "Opción Compartir en exportación de rutas para PC",
+            "desc": "Se incorpora el botón Compartir junto a la descarga del archivo para enviar directamente el track generado (KML o GPX)  aplicaciones de mensajería o gestor de archivos mediante el menú nativo del dispositivo.",
+            "icon": "ui-icons/fi-rr-share.svg"
+        },
+        {
+            "title": "Waypoint al importar ruta",
+            "desc": "Al importar un track GPX o KML, los waypoint ya no se interpretan como puntos de ruta ahora se dibujan como marcadores  junto con el trazado original como referencia visual mientras adaptas o editas la ruta.",
+            "icon": "ui-icons/fi-rr-route.svg"
+        },
         {
             "isHeader": true,
             "title": "V1.3.2 (23/11/26) - Novedades",

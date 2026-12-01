@@ -2,12 +2,50 @@
 // EXPORTER.JS - Gestor Avanzado de Exportación (KML jerárquico con estilos dasharray, GPX mixto y orux-track://)
 // ==========================================
 
+// ------------------------------------------------------------------
+// GUÍA DE MANTENIMIENTO (resumen del archivo)
+//
+// Exporta la ruta planificada a un archivo KML o GPX, pensado para abrirse en OruxMaps,
+// y permite compartirlo con la hoja de 'Compartir' del móvil o descargarlo.
+//
+// Qué exporta (leído de window.RoutePlanner, ver app-planner.js):
+//   - points ............ puntos de la ruta ({ coords:[lng,lat,ele], name }).
+//   - segments .......... tramos ({ name, color, profile, coordinates }); los de perfil
+//                         'manual-straight' se exportan como línea recta entre sus dos puntos.
+//   - currentRouteData / routesList ... ruta activa y sus indicaciones de giro (voiceHints).
+//
+// Estructura del archivo:
+//   1. Interfaz y compartir ...... init, botón 'Compartir', eventos, exportar/compartir/descargar.
+//   2. Indicaciones de giro ...... tabla de comandos de BRouter -> texto e iconos de Orux,
+//                                  y extracción de las indicaciones desde el planificador.
+//   3. Generadores de archivo .... buildKmlHierarchical (KML) y buildGpx (GPX).
+//   4. Descarga .................. triggerBlobDownload.
+//
+// Elementos del HTML que necesita (si cambia un id, hay que cambiarlo aquí):
+//   opt-btn-download-file (botón Descargar), export-filename-input (nombre de archivo),
+//   radios name="export-format" (kml / gpx) y side-panel-planner-options (panel que se cierra).
+//
+// Iconos de giro:
+//   - GPX: cada giro es un waypoint con el icono de Orux (<om:ext type="ICON">) = iconId.
+//   - KML: cada giro usa un SVG alojado en tronpo.github.io/otromundo/turn-icons (necesita conexión
+//     para verse). Se incluye también el dato ICON por compatibilidad; no está verificado que Orux lo use.
+//   - Los códigos de BRouter y los iconos de Orux se definen en getTurnCommandInfo.
+//
+// OJO: getExportParams permite exportar aunque solo haya POIs (PoiManager.pois), pero los generadores
+// KML/GPX actuales NO incluyen los POIs: en ese caso el archivo saldría sin ruta ni puntos.
+// ------------------------------------------------------------------
+
+// Objeto exportador. Se expone como window.RouteExporter (final del archivo).
 const RouteExporter = {
+    // ==== 1. INTERFAZ Y COMPARTIR ====
+    // init(): se ejecuta al cargar el DOM. El orden importa: primero se crea el botón 'Compartir' y después
+    // se registran los eventos (para poder engancharle el clic).
     init() {
         this.injectOruxOpenButton();
         this.setupEvents();
     },
 
+    // Detecta si el dispositivo es móvil o tablet (Android, iOS o puntero táctil). Solo cambia el texto del botón.
     isMobileOrTablet() {
         const ua = (navigator.userAgent || navigator.vendor || window.opera || "").toLowerCase();
         const platform = (navigator.userAgentData?.platform || navigator.platform || "").toLowerCase();
@@ -19,12 +57,14 @@ const RouteExporter = {
         return isAndroid || isIOS || isCoarsePointer;
     },
 
+    // Comprueba si el navegador permite compartir archivos con la hoja nativa (Web Share API).
     canShareFiles(fileObj) {
         return typeof navigator.share === "function" &&
             typeof navigator.canShare === "function" &&
             navigator.canShare({ files: [fileObj] });
     },
 
+    // Muestra un aviso flotante arriba durante 3,2 s (cian = correcto, rojo = error). Sustituye al anterior.
     showExportNotice(message, isError = false) {
         document.getElementById("exporter-floating-toast")?.remove();
 
@@ -57,6 +97,8 @@ const RouteExporter = {
         }, 3200);
     },
 
+    // Crea el botón 'Compartir' (id 'opt-btn-open-orux') junto al de 'Descargar': los agrupa en una fila.
+    // Si el botón de descargar no existe en el HTML o el botón ya fue creado, no hace nada.
     injectOruxOpenButton() {
         const btnDownload = document.getElementById("opt-btn-download-file");
         if (!btnDownload || document.getElementById("opt-btn-open-orux")) return;
@@ -110,6 +152,9 @@ const RouteExporter = {
         rowWrapper.appendChild(btnOrux);
     },
 
+    // Registra los eventos:
+    //   - Cambiar de formato (KML/GPX) actualiza la extensión del nombre de archivo.
+    //   - Botón Descargar -> executeExport(false); botón Compartir -> executeExport(true).
     setupEvents() {
         document.querySelectorAll('input[name="export-format"]').forEach(radio => {
             radio.addEventListener("change", (e) => {
@@ -140,6 +185,8 @@ const RouteExporter = {
         }
     },
 
+    // Reúne los datos para exportar: planificador, formato elegido y nombre de archivo (con la extensión
+    // correcta). Si no hay ruta, puntos ni POIs avisa y devuelve null.
     getExportParams() {
         const planner = window.RoutePlanner || (typeof RoutePlanner !== 'undefined' ? RoutePlanner : null);
         const poiMgr = window.PoiManager || (typeof PoiManager !== 'undefined' ? PoiManager : null);
@@ -164,6 +211,7 @@ const RouteExporter = {
         return { planner: planner || {}, format, filename };
     },
 
+    // Genera el contenido (KML o GPX) y lo descarga o lo comparte según el botón pulsado.
     async executeExport(openInOrux = false) {
         const params = this.getExportParams();
         if (!params) return;
@@ -187,6 +235,9 @@ const RouteExporter = {
         await this.shareTrackFile(content, filename, mimeType);
     },
 
+    // Comparte el archivo con la hoja nativa del sistema (p. ej. para abrirlo en OruxMaps). Si el navegador no
+    // lo permite o falla, lo descarga. Si el usuario cancela la hoja de compartir, no hace nada más.
+    // El botón queda desactivado ('Preparando...') mientras tanto y se restaura al terminar.
     async shareTrackFile(content, filename, mimeType) {
         const btnShare = document.getElementById("opt-btn-open-orux");
         const originalHTML = btnShare ? btnShare.innerHTML : "";
@@ -223,6 +274,8 @@ const RouteExporter = {
         this.triggerBlobDownload(content, filename, mimeType);
     },
 
+    // ==== 2. INDICACIONES DE GIRO ====
+    // Indica si se incluyen las indicaciones de giro en la exportación. Ahora siempre es true.
     includeTurnIndicators() {
         // Activado siempre (el interruptor de la interfaz ya no existe).
         // Para desactivarlo temporalmente, devuelve false.
@@ -237,9 +290,15 @@ const RouteExporter = {
     //  10 TLU (cambio sentido izq)  11 TRU (cambio sentido der)
     //  12 OFFR (fuera de ruta)  13 RNDB (rotonda)  14 RNLB (rotonda, tráfico por izq)
     //  15 TU (180°)  16 BL (beeline)
-    getTurnCommandInfo(cmdCode, exitNumber) {
+    // Traduce un comando de BRouter (y el nº de salida en rotondas) a: texto en español (text), nombre de
+    // símbolo (sym), icono de OruxMaps (iconId) y SVG del KML (iconKey).
+    // Para cambiar un icono de Orux o un texto, hay que editar la tabla 'map' de abajo.
+    // Las rotondas (comandos 13 y 14) se tratan aparte: icono 1009-1013 según la salida (1.ª a 5.ª) y 1020
+    // (rotonda genérica) con más de 5 salidas.
+    getTurnCommandInfo(cmdCode, exitNumber, turnAngle) {
         const code = parseInt(cmdCode, 10);
         const exit = Math.abs(parseInt(exitNumber, 10)) || 0;
+        const angle = Number(turnAngle);
 
         // iconId: códigos oficiales de icono de waypoint de OruxMaps (confirmados por su desarrollador):
         //   1000 izq · 1001 der · 1002 recto · 1003 volver · 1004-1008 desvíos/continuar
@@ -265,17 +324,37 @@ const RouteExporter = {
             const n = exit > 0 ? exit : 1;
             // Orux solo tiene iconos de salida 1..5 (1009-1013); más salidas -> rotonda genérica (1020)
             const iconId = n <= 5 ? 1008 + n : 1020;
+
+            let iconKey = "roundabout_straight";
+            if (!Number.isNaN(angle) && angle !== 0) {
+                // En BRouter: ángulos negativos = derecha (sentido antihorario en rotonda), positivos = izquierda
+                if (angle <= -120) iconKey = "roundabout_sharp_right";
+                else if (angle <= -60) iconKey = "roundabout_right";
+                else if (angle <= -20) iconKey = "roundabout_slight_right";
+                else if (angle < 20) iconKey = "roundabout_straight";
+                else if (angle < 60) iconKey = "roundabout_slight_left";
+                else if (angle < 120) iconKey = "roundabout_left";
+                else iconKey = "roundabout_sharp_left";
+            } else {
+                if (n === 1) iconKey = "roundabout_right";
+                else if (n === 2) iconKey = "roundabout_straight";
+                else if (n === 3) iconKey = "roundabout_left";
+                else iconKey = "roundabout_sharp_left";
+            }
+
             return {
                 text: exit > 0 ? `Rotonda: ${n}.ª salida` : "Rotonda",
                 sym: "Roundabout",
                 iconId,
-                iconKey: `roundabout_slight_right${Math.min(n, 5)}`
+                iconKey
             };
         }
 
         return map[code] || { text: "Indicacion de giro", sym: "Waypoint", iconId: 1002, iconKey: "continue" };
     },
 
+    // Devuelve la URL del SVG de un giro para el KML a partir de su iconKey.
+    // Si cambia el alojamiento de los iconos, hay que cambiar 'baseUrl'. Si la clave no existe usa 'continue.svg'.
     getTurnIconUrl(cmdOrKey) {
         const baseUrl = "https://tronpo.github.io/otromundo/turn-icons";
         const key = String(cmdOrKey ?? "").trim().toLowerCase();
@@ -290,11 +369,13 @@ const RouteExporter = {
             "fork_straight": "fork_straight.svg",
             "off_ramp_left": "off_ramp_left.svg",
             "off_ramp_right": "off_ramp_right.svg",
-            "roundabout_slight_right1": "roundabout_slight_right1.svg",
-            "roundabout_slight_right2": "roundabout_slight_right2.svg",
-            "roundabout_slight_right3": "roundabout_slight_right3.svg",
-            "roundabout_slight_right4": "roundabout_slight_right4.svg",
-            "roundabout_slight_right5": "roundabout_slight_right5.svg",
+            "roundabout_left": "roundabout_left.svg",
+            "roundabout_right": "roundabout_right.svg",
+            "roundabout_sharp_left": "roundabout_sharp_left.svg",
+            "roundabout_sharp_right": "roundabout_sharp_right.svg",
+            "roundabout_slight_left": "roundabout_slight_left.svg",
+            "roundabout_slight_right": "roundabout_slight_right.svg",
+            "roundabout_straight": "roundabout_straight.svg",
             "start": "start.svg",
             "straight_left": "straight_left.svg",
             "straight_right": "straight_right.svg",
@@ -310,12 +391,15 @@ const RouteExporter = {
         return `${baseUrl}/${map[key] || "continue.svg"}`;
     },
 
+    // Obtiene las indicaciones de giro de un objeto (ruta o tramo) probando varios nombres de campo.
     getHintsFromSource(src) {
         if (!src || typeof src !== "object") return [];
         const raw = src.voiceHints || src.voice_hints || src.turnHints || src.instructions;
         return Array.isArray(raw) ? raw : [];
     },
 
+    // Convierte el índice de una indicación, que es local a un tramo, en un índice de la traza completa.
+    // Es la misma lógica que usa calcularRutaBRouter en app-planner.js al unir tramos; es solo un respaldo.
     mapSegmentHintIndex(localIdx, segIdx, segCoordsLength, combinedLengthSoFar) {
         const parsedLocal = parseInt(localIdx, 10);
         if (Number.isNaN(parsedLocal) || parsedLocal < 0) return 0;
@@ -335,14 +419,20 @@ const RouteExporter = {
         return junctionIdx + clampedLocal;
     },
 
+    // Obtiene la lista de giros de la ruta activa, ya con coordenadas, texto e icono. Orden de preferencia:
+    //   1. currentRouteData.voiceHints (lo habitual), 2. la ruta activa en routesList, 3. los tramos por separado.
+    // Se descartan los comandos 'fuera de ruta' y 'beeline' y los que no tienen coordenada.
+    // Cada resultado incluye la distancia (calculada sobre la traza) hasta la siguiente indicación.
     extractRouteTurnHints(planner) {
         const activeRoute = Array.isArray(planner.routesList)
             ? planner.routesList[planner.currentRouteIndex || 0]
             : null;
         const coords = planner.currentRouteData?.coordinates || activeRoute?.coordinates || [];
+        // Primer intento de obtener las indicaciones, en la ruta activa.
         let hints = this.getHintsFromSource(planner.currentRouteData);
         if (hints.length === 0) hints = this.getHintsFromSource(activeRoute);
 
+        // Respaldo: si la ruta no las trae, se juntan las de cada tramo ajustando sus índices.
         if ((!Array.isArray(hints) || hints.length === 0) && Array.isArray(planner.segments)) {
             const combined = [];
             let combinedLengthSoFar = 0;
@@ -390,7 +480,8 @@ const RouteExporter = {
 
                 // Formato BRouter: [index, command, exitNumber, distanceToNext, angle]
                 const exitNumber = parseInt(h[2], 10);
-                const info = this.getTurnCommandInfo(cmd, exitNumber);
+                const turnAngle = h[4] !== undefined ? parseFloat(h[4]) : NaN;
+                const info = this.getTurnCommandInfo(cmd, exitNumber, turnAngle);
 
                 return {
                     coordIdx,
@@ -421,6 +512,7 @@ const RouteExporter = {
             });
     },
 
+    // Distancia en metros entre dos coordenadas (Haversine). Ojo al orden: (lat1, lon1, lat2, lon2).
     haversineMeters(lat1, lon1, lat2, lon2) {
         const R = 6371000;
         const toRad = (x) => x * Math.PI / 180;
@@ -431,6 +523,7 @@ const RouteExporter = {
         return 2 * R * Math.asin(Math.sqrt(a));
     },
 
+    // Convierte un color web '#RRGGBB' al formato de KML (aabbggrr, opaco). Si no es válido usa cian.
     hexToKmlColor(hex) {
         if (!hex || !hex.startsWith('#') || hex.length < 7) return 'ff00e5ff';
         const r = hex.substring(1, 3);
@@ -439,6 +532,9 @@ const RouteExporter = {
         return `ff${b}${g}${r}`;
     },
 
+    // ==== 3. GENERADORES DE ARCHIVO ====
+    // Genera el KML con esta estructura: estilos de línea por tramo, estilos de iconos de giro, carpeta de
+    // waypoints, carpeta de indicaciones de giro y carpeta de traza (un Placemark por tramo).
     buildKmlHierarchical(filename, planner) {
         let kml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
         kml += `<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:om="http://www.oruxmaps.com/oruxmapsextensions/1/0" xmlns:gx="http://www.google.com/kml/ext/2.2">\n`;
@@ -446,6 +542,7 @@ const RouteExporter = {
         kml += `  <name><![CDATA[${filename.replace('.kml', '')}]]></name>\n`;
 
         // Definición de Estilos KML de los tramos de ruta
+        // Estilos de los tramos: color y grosor de cada línea (el color es el elegido en la lista de tramos).
         if (planner.segments && planner.segments.length > 0) {
             planner.segments.forEach((seg, sIdx) => {
                 const isManual = seg.profile === "manual-straight";
@@ -462,6 +559,7 @@ const RouteExporter = {
         }
 
         // Extraer indicadores de giro una sola vez si el ajuste está activado
+        // Se extraen los giros una sola vez (ahora siempre activados) y se define un estilo de icono por cada tipo.
         const turnHints = this.includeTurnIndicators() ? this.extractRouteTurnHints(planner) : [];
         const definedTurnStyleCmds = new Set();
 
@@ -481,6 +579,7 @@ const RouteExporter = {
         }
 
         // Carpeta 1: Waypoints de Ruta
+        // Carpeta de waypoints: los puntos de la ruta (Inicio, Vía, Final o nombre personalizado).
         if (planner.points && planner.points.length > 0) {
             kml += `  <Folder>\n`;
             kml += `    <name><![CDATA[Waypoints de Ruta]]></name>\n`;
@@ -497,6 +596,7 @@ const RouteExporter = {
         }
 
         // Carpeta de Indicadores de Dirección (BRouter)
+        // Carpeta de indicaciones de giro: un Placemark por giro, con su texto, icono (SVG) y el dato ICON de Orux.
         if (turnHints.length > 0) {
             kml += `  <Folder>\n`;
             kml += `    <name><![CDATA[Indicadores de Dirección]]></name>\n`;
@@ -521,6 +621,8 @@ const RouteExporter = {
         }
 
         // Carpeta 2: Traza desglosada por Segmentos
+        // Carpeta de traza: un Placemark por tramo, con su estilo. Los tramos manuales llevan 'dasharray' (discontinua) y
+        // se exportan como recta entre sus dos puntos; el resto usa la traza completa del tramo.
         if (planner.segments && planner.segments.length > 0 && planner.points && planner.points.length >= 2) {
             kml += `  <Folder>\n`;
             kml += `    <name><![CDATA[Traza de Ruta (Mixta)]]></name>\n`;
@@ -564,6 +666,8 @@ const RouteExporter = {
         return kml;
     },
 
+    // Genera el GPX: waypoints de la ruta, waypoints de giro (con icono de Orux) y una única traza (<trk>)
+    // con todos los tramos unidos.
     buildGpx(filename, planner) {
         let gpx = `<?xml version="1.0" encoding="UTF-8"?>\n`;
         gpx += `<gpx version="1.1" creator="Otromundo - PWA" xmlns="http://www.topografix.com/GPX/1/1" xmlns:om="http://www.oruxmaps.com/oruxmapsextensions/1/0">\n`;
@@ -572,6 +676,7 @@ const RouteExporter = {
         gpx += `    <time>${new Date().toISOString()}</time>\n`;
         gpx += `  </metadata>\n`;
 
+        // Waypoints de la ruta.
         if (planner.points && planner.points.length > 0) {
             planner.points.forEach((p, idx) => {
                 gpx += `  <wpt lat="${p.coords[1]}" lon="${p.coords[0]}">\n`;
@@ -581,6 +686,7 @@ const RouteExporter = {
             });
         }
 
+        // Waypoints de las indicaciones de giro, con el icono de Orux en <om:ext type="ICON">.
         if (this.includeTurnIndicators()) {
             const turnHints = this.extractRouteTurnHints(planner);
             turnHints.forEach((turn) => {
@@ -597,6 +703,8 @@ const RouteExporter = {
             });
         }
 
+        // Traza: se unen los tramos en un solo segmento; el primer punto de cada tramo posterior se omite porque
+        // coincide con el último del anterior.
         if (planner.segments && planner.segments.length > 0 && planner.points && planner.points.length >= 2) {
             gpx += `  <trk>\n`;
             gpx += `    <name><![CDATA[${filename.replace('.gpx', '')}]]></name>\n`;
@@ -629,6 +737,8 @@ const RouteExporter = {
         return gpx;
     },
 
+    // ==== 4. DESCARGA ====
+    // Descarga el contenido como archivo mediante un enlace temporal; se limpia a los 100 ms.
     triggerBlobDownload(content, filename, contentType) {
         const blob = new Blob([content], { type: contentType });
         const url = URL.createObjectURL(blob);
@@ -645,7 +755,9 @@ const RouteExporter = {
     }
 };
 
+// Se expone globalmente para poder usarse desde otros archivos.
 window.RouteExporter = RouteExporter;
+// Arranque: inicializa el exportador al cargar el DOM.
 document.addEventListener("DOMContentLoaded", () => {
     RouteExporter.init();
 });
