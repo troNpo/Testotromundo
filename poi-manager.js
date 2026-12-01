@@ -1737,9 +1737,9 @@ const PoiManager = {
                 return gpx.replace("</gpx>", `${poiWaypoints}\n</gpx>`);
             };
 
-            const origBuildKml = exp.buildKmlHierarchical.bind(exp);
-            exp.buildKmlHierarchical = (filename, planner) => {
-                let kml = origBuildKml(filename, planner);
+                       const origBuildKml = exp.buildKmlHierarchical.bind(exp);
+            exp.buildKmlHierarchical = (filename, planner, isKmz = false) => {
+                let kml = origBuildKml(filename, planner, isKmz);
                 if (this.pois.length === 0) return kml;
 
                 const uniqueIcons = [...new Set(this.pois.map(p => this.getPoiVisualMeta(p).icon))];
@@ -1748,7 +1748,9 @@ const PoiManager = {
                 const poiStyles = uniqueIcons.map((iconPath, idx) => {
                     const styleId = `poi_icon_style_${idx}`;
                     styleIdMap[iconPath] = styleId;
-                    const iconUrl = this.resolvePublicIconUrl(iconPath);
+                    const iconUrl = isKmz
+                        ? `files/${iconPath}`
+                        : this.resolvePublicIconUrl(iconPath);
                     return [
                         `  <Style id="${styleId}">`,
                         `    <IconStyle>`,
@@ -1782,6 +1784,7 @@ const PoiManager = {
         }, 200);
     }
 };
+
 
 window.PoiManager = PoiManager;
 if (document.readyState === "loading") {
