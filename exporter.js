@@ -26,6 +26,17 @@ const RouteExporter = {
             navigator.canShare({ files: [fileObj] });
     },
 
+    cdata(value) {
+        return `<![CDATA[${String(value ?? "").replace(/]]>/g, "]]]]><![CDATA[>")}]]>`;
+    },
+
+    sanitizeFilename(rawName, format) {
+        const ext = `.${format.toLowerCase()}`;
+        let base = String(rawName ?? "").trim().replace(/[\/\\:*?"<>|]/g, "_");
+        base = base.replace(/\.(kml|kmz|gpx)$/i, "").trim();
+        return `${base || "otromundo_ruta"}${ext}`;
+    },
+
     showExportNotice(message, isError = false) {
         document.getElementById("exporter-floating-toast")?.remove();
 
@@ -116,9 +127,7 @@ const RouteExporter = {
             radio.addEventListener("change", (e) => {
                 const input = document.getElementById("export-filename-input");
                 if (!input) return;
-                const val = input.value.trim();
-                const baseName = val.includes('.') ? val.substring(0, val.lastIndexOf('.')) : val;
-                input.value = `${baseName || 'otromundo_ruta'}.${e.target.value}`;
+                input.value = this.sanitizeFilename(input.value, e.target.value);
             });
         });
 
@@ -155,26 +164,31 @@ const RouteExporter = {
 
         let format = 'kml';
         document.querySelectorAll('input[name="export-format"]').forEach(r => {
-            if (r.checked) format = r.value;
+            if (r.checked) format = r.value.toLowerCase();
         });
 
         const inputNombre = document.getElementById("export-filename-input");
-        let filename = inputNombre && inputNombre.value.trim() ? inputNombre.value.trim() : `otromundo_ruta.${format}`;
-        if (!filename.endsWith(`.${format}`)) filename += `.${format}`;
+        const filename = this.sanitizeFilename(inputNombre ? inputNombre.value : "", format);
 
         return { planner: planner || {}, format, filename };
     },
 
-    // Carga JSZip dinámicamente si no está ya incluido en index.html
+    // Carga JSZip priorizando copia local (para offline) con respaldo CDN
     async ensureJSZip() {
         if (window.JSZip) return window.JSZip;
-        return new Promise((resolve, reject) => {
+        const loadScript = (src) => new Promise((resolve, reject) => {
             const script = document.createElement("script");
-            script.src = "https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js";
+            script.src = src;
             script.onload = () => resolve(window.JSZip);
-            script.onerror = () => reject(new Error("No se pudo cargar JSZip para crear el KMZ"));
+            script.onerror = () => reject(new Error(`No se pudo cargar ${src}`));
             document.head.appendChild(script);
         });
+
+        try {
+            return await loadScript("lib/jszip.min.js");
+        } catch {
+            return await loadScript("https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js");
+        }
     },
 
     async executeExport(openInOrux = false) {
@@ -249,11 +263,10 @@ const RouteExporter = {
     },
 
     // ==== 2. INDICACIONES DE GIRO ====
-   includeTurnIndicators() {
-    const toggle = document.getElementById("toggle-export-turn-indicators");
-    return toggle ? toggle.checked : true;
-},
-
+    includeTurnIndicators() {
+        const toggle = document.getElementById("toggle-export-turn-indicators");
+        return toggle ? toggle.checked : true;
+    },
 
     getTurnCommandInfo(cmdCode, exitNumber, turnAngle) {
         const code = parseInt(cmdCode, 10);
@@ -274,7 +287,6 @@ const RouteExporter = {
             15: { text: "Media vuelta",                 sym: "U-turn",       iconId: 1003, iconKey: "uturn" }
         };
 
-        // Corrección: asignar siempre el icono de rotonda según el número de salida (n)
         if (code === 13 || code === 14) {
             const n = exit > 0 ? exit : 1;
             const iconId = n <= 5 ? 1008 + n : 1020;
@@ -331,9 +343,7 @@ const RouteExporter = {
 
     getTurnIconUrl(cmdOrKey, isKmz = false) {
         const file = this.getTurnIconFilename(cmdOrKey);
-        if (isKmz) {
-            return `files/${file}`;
-        }
+        if (isKmz) return `files/${file}`;
         return `https://tronpo.github.io/otromundo/turn-icons/${file}`;
     },
 
@@ -405,7 +415,6 @@ const RouteExporter = {
 
                 const cmd = parseInt(h[1], 10);
                 if (Number.isNaN(cmd)) return null;
-
                 if (cmd === 12 || cmd === 16) return null;
 
                 const exitNumber = parseInt(h[2], 10);
@@ -459,7 +468,6 @@ const RouteExporter = {
     },
 
     // ==== 3. GENERADORES DE ARCHIVO ====
-        // Devuelve solo los puntos de ruta que NO sean ya un POI (evita duplicados entre carpetas/wpts)
     getPureRouteWaypoints(planner) {
         if (!Array.isArray(planner.points) || planner.points.length === 0) return [];
         const poiMgr = window.PoiManager || (typeof PoiManager !== "undefined" ? PoiManager : null);
@@ -469,10 +477,10 @@ const RouteExporter = {
         const poiIds = new Set(pois.map(poi => String(poi.id)));
 
         return planner.points.filter((pt) => {
-            if (pt.poiId !== undefined && pt.poiId !== null && poiIds.has(String(pt.poiId))) {
+            const linkedId = pt.linkedPoiId ?? pt.poiId;
+            if (linkedId !== undefined && linkedId !== null && poiIds.has(String(linkedId))) {
                 return false;
             }
-            // Respaldo por coincidencia exacta de coordenadas y nombre si no tuviera poiId
             const isSameAsPoi = pois.some((poi) =>
                 Array.isArray(poi.coords) &&
                 Array.isArray(pt.coords) &&
@@ -484,14 +492,40 @@ const RouteExporter = {
         });
     },
 
+    getAltRoutes(planner) {
+        if (planner.altRoutesStale) return [];
+        const activeRouteIdx = planner.currentRouteIndex || 0;
+        if (!Array.isArray(planner.routesList)) return [];
+
+        return planner.routesList
+            .map((r, idx) => ({ route: r, idx }))
+            .filter(item =>
+                item.idx !== activeRouteIdx &&
+                Array.isArray(item.route?.coordinates) &&
+                item.route.coordinates.length >= 2
+            );
+    },
+
+    getFallbackTrackCoords(planner) {
+        const activeRoute = Array.isArray(planner.routesList)
+            ? planner.routesList[planner.currentRouteIndex || 0]
+            : null;
+        const coords = planner.currentRouteData?.coordinates || activeRoute?.coordinates || [];
+        return Array.isArray(coords) && coords.length >= 2 ? coords : [];
+    },
+
     buildKmlHierarchical(filename, planner, isKmz = false) {
         const docTitle = filename.replace(/\.(kml|kmz)$/i, '');
+        const hasSegments = Array.isArray(planner.segments) && planner.segments.length > 0 && Array.isArray(planner.points) && planner.points.length >= 2;
+        const fallbackCoords = !hasSegments ? this.getFallbackTrackCoords(planner) : [];
+        const altRoutes = this.getAltRoutes(planner);
+
         let kml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
         kml += `<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:om="http://www.oruxmaps.com/oruxmapsextensions/1/0" xmlns:gx="http://www.google.com/kml/ext/2.2">\n`;
         kml += `<Document>\n`;
-        kml += `  <name><![CDATA[${docTitle}]]></name>\n`;
+        kml += `  <name>${this.cdata(docTitle)}</name>\n`;
 
-        if (planner.segments && planner.segments.length > 0) {
+        if (hasSegments) {
             planner.segments.forEach((seg, sIdx) => {
                 const isManual = seg.profile === "manual-straight";
                 const styleId = `seg_style_${sIdx}`;
@@ -504,6 +538,22 @@ const RouteExporter = {
                 kml += `    </LineStyle>\n`;
                 kml += `  </Style>\n`;
             });
+        } else if (fallbackCoords.length >= 2) {
+            kml += `  <Style id="seg_style_0">\n`;
+            kml += `    <LineStyle>\n`;
+            kml += `      <color>ff00e5ff</color>\n`;
+            kml += `      <width>4</width>\n`;
+            kml += `    </LineStyle>\n`;
+            kml += `  </Style>\n`;
+        }
+
+        if (altRoutes.length > 0) {
+            kml += `  <Style id="alt_route_style">\n`;
+            kml += `    <LineStyle>\n`;
+            kml += `      <color>aa999999</color>\n`;
+            kml += `      <width>3</width>\n`;
+            kml += `    </LineStyle>\n`;
+            kml += `  </Style>\n`;
         }
 
         const turnHints = this.includeTurnIndicators() ? this.extractRouteTurnHints(planner) : [];
@@ -524,49 +574,50 @@ const RouteExporter = {
             });
         }
 
-               const routeWaypoints = this.getPureRouteWaypoints(planner);
+        const routeWaypoints = this.getPureRouteWaypoints(planner);
         if (routeWaypoints.length > 0) {
             kml += `  <Folder>\n`;
-            kml += `    <name><![CDATA[Waypoints de Ruta]]></name>\n`;
+            kml += `    <name>${this.cdata("Waypoints de Ruta")}</name>\n`;
             routeWaypoints.forEach((p, idx) => {
                 const puntoName = p.name || (`Punto ${idx + 1}`);
+                const ele = Number.isFinite(p.coords[2]) ? p.coords[2] : 0;
                 kml += `    <Placemark>\n`;
-                kml += `      <name><![CDATA[${puntoName}]]></name>\n`;
+                kml += `      <name>${this.cdata(puntoName)}</name>\n`;
                 kml += `      <Point>\n`;
-                kml += `        <coordinates>${p.coords[0]},${p.coords[1]},${p.coords[2] || 0}</coordinates>\n`;
+                kml += `        <coordinates>${p.coords[0]},${p.coords[1]},${ele}</coordinates>\n`;
                 kml += `      </Point>\n`;
                 kml += `    </Placemark>\n`;
             });
             kml += `  </Folder>\n`;
         }
 
-
         if (turnHints.length > 0) {
             kml += `  <Folder>\n`;
-            kml += `    <name><![CDATA[Indicadores de Dirección]]></name>\n`;
+            kml += `    <name>${this.cdata("Indicadores de Dirección")}</name>\n`;
             turnHints.forEach((turn) => {
                 const styleTag = definedTurnStyleCmds.has(turn.iconKey)
                     ? `      <styleUrl>#turn_${turn.iconKey}</styleUrl>\n`
                     : ``;
+                const ele = Number.isFinite(turn.ele) ? turn.ele : 0;
                 kml += `    <Placemark>\n`;
-                kml += `      <name><![CDATA[${turn.name}]]></name>\n`;
-                kml += `      <description><![CDATA[${turn.desc}]]></description>\n`;
+                kml += `      <name>${this.cdata(turn.name)}</name>\n`;
+                kml += `      <description>${this.cdata(turn.desc)}</description>\n`;
                 kml += styleTag;
                 kml += `      <ExtendedData>\n`;
                 kml += `        <Data name="ICON"><value>${turn.iconId}</value></Data>\n`;
                 kml += `        <Data name="ICON_SUBTYPE"><value>0</value></Data>\n`;
                 kml += `      </ExtendedData>\n`;
                 kml += `      <Point>\n`;
-                kml += `        <coordinates>${turn.lon},${turn.lat},${turn.ele || 0}</coordinates>\n`;
+                kml += `        <coordinates>${turn.lon},${turn.lat},${ele}</coordinates>\n`;
                 kml += `      </Point>\n`;
                 kml += `    </Placemark>\n`;
             });
             kml += `  </Folder>\n`;
         }
 
-        if (planner.segments && planner.segments.length > 0 && planner.points && planner.points.length >= 2) {
+        if (hasSegments) {
             kml += `  <Folder>\n`;
-            kml += `    <name><![CDATA[Traza de Ruta (Mixta)]]></name>\n`;
+            kml += `    <name>${this.cdata("Traza de Ruta (Mixta)")}</name>\n`;
 
             planner.segments.forEach((seg, sIdx) => {
                 const pStart = planner.points[sIdx]?.coords;
@@ -582,7 +633,7 @@ const RouteExporter = {
                 const styleId = `seg_style_${sIdx}`;
 
                 kml += `    <Placemark>\n`;
-                kml += `      <name><![CDATA[${segName}]]></name>\n`;
+                kml += `      <name>${this.cdata(segName)}</name>\n`;
                 kml += `      <styleUrl>#${styleId}</styleUrl>\n`;
                 if (isManual) {
                     kml += `      <ExtendedData>\n`;
@@ -593,12 +644,52 @@ const RouteExporter = {
                 kml += `        <tessellate>1</tessellate>\n`;
                 kml += `        <coordinates>\n`;
                 kml += `          `;
-                kml += subCoords.map(c => `${c[0]},${c[1]},${c[2] || 0}`).join(" ");
+                kml += subCoords.map(c => `${c[0]},${c[1]},${Number.isFinite(c[2]) ? c[2] : 0}`).join(" ");
                 kml += `\n        </coordinates>\n`;
                 kml += `      </LineString>\n`;
                 kml += `    </Placemark>\n`;
             });
 
+            kml += `  </Folder>\n`;
+        } else if (fallbackCoords.length >= 2) {
+            kml += `  <Folder>\n`;
+            kml += `    <name>${this.cdata("Traza de Ruta")}</name>\n`;
+            kml += `    <Placemark>\n`;
+            kml += `      <name>${this.cdata(docTitle)}</name>\n`;
+            kml += `      <styleUrl>#seg_style_0</styleUrl>\n`;
+            kml += `      <LineString>\n`;
+            kml += `        <tessellate>1</tessellate>\n`;
+            kml += `        <coordinates>\n`;
+            kml += `          `;
+            kml += fallbackCoords.map(c => `${c[0]},${c[1]},${Number.isFinite(c[2]) ? c[2] : 0}`).join(" ");
+            kml += `\n        </coordinates>\n`;
+            kml += `      </LineString>\n`;
+            kml += `    </Placemark>\n`;
+            kml += `  </Folder>\n`;
+        }
+
+        if (altRoutes.length > 0) {
+            kml += `  <Folder>\n`;
+            kml += `    <name>${this.cdata("Rutas Alternativas")}</name>\n`;
+            altRoutes.forEach(({ route, idx }) => {
+                const distKm = route.distance ? ` (${(route.distance / 1000).toFixed(1).replace('.', ',')} km)` : '';
+                const altName = route.name || `Alternativa ${idx + 1}${distKm}`;
+
+                kml += `    <Placemark>\n`;
+                kml += `      <name>${this.cdata(altName)}</name>\n`;
+                kml += `      <styleUrl>#alt_route_style</styleUrl>\n`;
+                kml += `      <ExtendedData>\n`;
+                kml += `        <Data name="dasharray"><value>4,4</value></Data>\n`;
+                kml += `      </ExtendedData>\n`;
+                kml += `      <LineString>\n`;
+                kml += `        <tessellate>1</tessellate>\n`;
+                kml += `        <coordinates>\n`;
+                kml += `          `;
+                kml += route.coordinates.map(c => `${c[0]},${c[1]},${Number.isFinite(c[2]) ? c[2] : 0}`).join(" ");
+                kml += `\n        </coordinates>\n`;
+                kml += `      </LineString>\n`;
+                kml += `    </Placemark>\n`;
+            });
             kml += `  </Folder>\n`;
         }
 
@@ -607,8 +698,7 @@ const RouteExporter = {
         return kml;
     },
 
-    // Construye el archivo KMZ (ZIP con doc.kml y los iconos SVG usados en files/)
-       // Construye el archivo KMZ (ZIP con doc.kml y los iconos SVG usados de giros y POIs en files/)
+    // Construye el archivo KMZ (ZIP con doc.kml y los iconos SVG usados de giros y POIs en files/)
     async buildKmzBlob(filename, planner) {
         const JSZipLib = await this.ensureJSZip();
         const zip = new JSZipLib();
@@ -635,14 +725,21 @@ const RouteExporter = {
 
         // 2. Iconos SVG de POIs (si PoiManager está cargado y tiene POIs)
         const poiMgr = window.PoiManager || (typeof PoiManager !== "undefined" ? PoiManager : null);
-        if (poiMgr && Array.isArray(poiMgr.pois) && poiMgr.pois.length > 0) {
-            const uniquePoiPaths = [...new Set(poiMgr.pois.map(p => poiMgr.getPoiVisualMeta(p).icon))];
+        if (poiMgr && Array.isArray(poiMgr.pois) && poiMgr.pois.length > 0 && typeof poiMgr.getPoiVisualMeta === "function") {
+            const uniquePoiPaths = new Set();
+            poiMgr.pois.forEach((p) => {
+                try {
+                    const iconPath = poiMgr.getPoiVisualMeta(p)?.icon;
+                    if (iconPath) uniquePoiPaths.add(iconPath);
+                } catch (e) {
+                    console.warn("No se pudo obtener el icono visual de un POI:", e);
+                }
+            });
 
-            await Promise.all(uniquePoiPaths.map(async (relPath) => {
+            await Promise.all([...uniquePoiPaths].map(async (relPath) => {
                 try {
                     const resp = await fetch(relPath);
                     if (resp.ok) {
-                        // Guarda como files/pois_otromundo/<categoria>/<archivo>.svg
                         filesFolder.file(relPath, await resp.text());
                     }
                 } catch (e) {
@@ -658,33 +755,35 @@ const RouteExporter = {
         });
     },
 
-
     buildGpx(filename, planner) {
+        const trackTitle = filename.replace(/\.gpx$/i, '');
+        const hasSegments = Array.isArray(planner.segments) && planner.segments.length > 0 && Array.isArray(planner.points) && planner.points.length >= 2;
+        const fallbackCoords = !hasSegments ? this.getFallbackTrackCoords(planner) : [];
+
         let gpx = `<?xml version="1.0" encoding="UTF-8"?>\n`;
         gpx += `<gpx version="1.1" creator="Otromundo - PWA" xmlns="http://www.topografix.com/GPX/1/1" xmlns:om="http://www.oruxmaps.com/oruxmapsextensions/1/0">\n`;
         gpx += `  <metadata>\n`;
-        gpx += `    <name><![CDATA[${filename.replace('.gpx', '')}]]></name>\n`;
+        gpx += `    <name>${this.cdata(trackTitle)}</name>\n`;
         gpx += `    <time>${new Date().toISOString()}</time>\n`;
         gpx += `  </metadata>\n`;
 
-               const routeWaypoints = this.getPureRouteWaypoints(planner);
+        const routeWaypoints = this.getPureRouteWaypoints(planner);
         if (routeWaypoints.length > 0) {
             routeWaypoints.forEach((p, idx) => {
                 gpx += `  <wpt lat="${p.coords[1]}" lon="${p.coords[0]}">\n`;
-                if (p.coords[2] !== undefined) gpx += `    <ele>${p.coords[2]}</ele>\n`;
-                gpx += `    <name><![CDATA[${p.name || ('Punto ' + (idx + 1))}]]></name>\n`;
+                if (Number.isFinite(p.coords[2])) gpx += `    <ele>${p.coords[2]}</ele>\n`;
+                gpx += `    <name>${this.cdata(p.name || ('Punto ' + (idx + 1)))}</name>\n`;
                 gpx += `  </wpt>\n`;
             });
         }
-
 
         if (this.includeTurnIndicators()) {
             const turnHints = this.extractRouteTurnHints(planner);
             turnHints.forEach((turn) => {
                 gpx += `  <wpt lat="${turn.lat}" lon="${turn.lon}">\n`;
-                if (turn.ele !== undefined) gpx += `    <ele>${turn.ele}</ele>\n`;
-                gpx += `    <name><![CDATA[${turn.name}]]></name>\n`;
-                gpx += `    <desc><![CDATA[${turn.desc}]]></desc>\n`;
+                if (Number.isFinite(turn.ele)) gpx += `    <ele>${turn.ele}</ele>\n`;
+                gpx += `    <name>${this.cdata(turn.name)}</name>\n`;
+                gpx += `    <desc>${this.cdata(turn.desc)}</desc>\n`;
                 gpx += `    <extensions>\n`;
                 gpx += `      <om:oruxmapsextensions xmlns:om="http://www.oruxmaps.com/oruxmapsextensions/1/0">\n`;
                 gpx += `        <om:ext type="ICON" subtype="0">${turn.iconId}</om:ext>\n`;
@@ -694,9 +793,9 @@ const RouteExporter = {
             });
         }
 
-        if (planner.segments && planner.segments.length > 0 && planner.points && planner.points.length >= 2) {
+        if (hasSegments) {
             gpx += `  <trk>\n`;
-            gpx += `    <name><![CDATA[${filename.replace('.gpx', '')}]]></name>\n`;
+            gpx += `    <name>${this.cdata(trackTitle)}</name>\n`;
             gpx += `    <trkseg>\n`;
 
             planner.segments.forEach((seg, sIdx) => {
@@ -713,14 +812,41 @@ const RouteExporter = {
                     if (sIdx > 0 && cIdx === 0) return;
 
                     gpx += `      <trkpt lat="${c[1]}" lon="${c[0]}">\n`;
-                    if (c[2] !== undefined) gpx += `        <ele>${c[2]}</ele>\n`;
+                    if (Number.isFinite(c[2])) gpx += `        <ele>${c[2]}</ele>\n`;
                     gpx += `      </trkpt>\n`;
                 });
             });
 
             gpx += `    </trkseg>\n`;
             gpx += `  </trk>\n`;
+        } else if (fallbackCoords.length >= 2) {
+            gpx += `  <trk>\n`;
+            gpx += `    <name>${this.cdata(trackTitle)}</name>\n`;
+            gpx += `    <trkseg>\n`;
+            fallbackCoords.forEach((c) => {
+                gpx += `      <trkpt lat="${c[1]}" lon="${c[0]}">\n`;
+                if (Number.isFinite(c[2])) gpx += `        <ele>${c[2]}</ele>\n`;
+                gpx += `      </trkpt>\n`;
+            });
+            gpx += `    </trkseg>\n`;
+            gpx += `  </trk>\n`;
         }
+
+        const altRoutes = this.getAltRoutes(planner);
+        altRoutes.forEach(({ route, idx }) => {
+            const distKm = route.distance ? ` (${(route.distance / 1000).toFixed(1).replace('.', ',')} km)` : '';
+            const altName = route.name || `Alternativa ${idx + 1}${distKm}`;
+            gpx += `  <trk>\n`;
+            gpx += `    <name>${this.cdata(altName)}</name>\n`;
+            gpx += `    <trkseg>\n`;
+            route.coordinates.forEach((c) => {
+                gpx += `      <trkpt lat="${c[1]}" lon="${c[0]}">\n`;
+                if (Number.isFinite(c[2])) gpx += `        <ele>${c[2]}</ele>\n`;
+                gpx += `      </trkpt>\n`;
+            });
+            gpx += `    </trkseg>\n`;
+            gpx += `  </trk>\n`;
+        });
 
         gpx += `</gpx>`;
         return gpx;
