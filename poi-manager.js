@@ -1734,7 +1734,11 @@ const PoiManager = {
                     return `  <wpt lat="${poi.coords[1]}" lon="${poi.coords[0]}">\n    <name><![CDATA[${poi.name}]]></name>${descTag}\n    <type><![CDATA[${visual.label}]]></type>\n  </wpt>`;
                 }).join("\n");
 
-                return gpx.replace("</gpx>", `${poiWaypoints}\n</gpx>`);
+                // GPX 1.1 exige el orden metadata > wpt* > rte* > trk*: los POIs se insertan ANTES de <trk>
+                // (si no hay track, justo antes de </gpx>)
+                const trkIdx = gpx.indexOf("  <trk>");
+                const insertAt = trkIdx !== -1 ? trkIdx : gpx.lastIndexOf("</gpx>");
+                return gpx.slice(0, insertAt) + poiWaypoints + "\n" + gpx.slice(insertAt);
             };
 
                        const origBuildKml = exp.buildKmlHierarchical.bind(exp);

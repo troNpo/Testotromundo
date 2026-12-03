@@ -1,11 +1,41 @@
 window.PLANNER_CHANGELOG_DATA = {
-    "version": "V1.5",
+    "version": "V1.6",
     "title": "Novedades en OtroMundo",
     "sections": [
         {
             "isHeader": true,
-            "title": "V1.5 (30/11/26) - Novedades",
+            "title": "V1.6 (03/12/26) - Novedades",
             "icon": "ui-icons/fi-rr-star.svg"
+        },
+        {
+            "title": "Explorador de POIs de OpenStreetMap (Nominatim)",
+            "desc": "Nueva herramienta en la pestaña POIs para descubrir cimas, collados, miradores, fuentes, refugios, patrimonio y servicios dentro del área visible del mapa. Combina búsqueda por etiquetas OSM y topónimos clave, acumula hallazgos sin duplicados, filtra por distancia a la ruta activa y permite guardarlos en un toque o integrarlos directamente en el trazado.",
+            "icon": "ui-icons/fi-rr-search.svg"
+        },
+        {
+            "title": "Mini guía desplegable en el explorador de POIs",
+            "desc": "Nueva guía interactiva («Saber más») en el selector de categorías con recomendaciones de encuadre, uso de filtros sobre ruta y funcionamiento de la cobertura de nombres en OpenStreetMap.",
+            "icon": "ui-icons/fi-rr-map.svg"
+        },
+        {
+            "isHeader": true,
+            "title": "V1.6 - Mejoras y Correcciones",
+            "icon": "ui-icons/fi-rr-tools.svg"
+        },
+        {
+            "title": "Exportación limpia sin POIs duplicados en KML, KMZ y GPX",
+            "desc": "Optimización del motor de exportación para evitar que los POIs incluidos como puntos de paso en la ruta se dupliquen en la carpeta de waypoints genéricos, conservándolos una única vez en la sección de Puntos de Interés con su icono SVG y descripción.",
+            "icon": "ui-icons/fi-rr-file-download.svg"
+        },
+        {
+            "isHeader": true,
+            "title": "V1.5 (01/12/26) - Novedades",
+            "icon": "ui-icons/fi-rr-star.svg"
+        },
+        {
+            "title": "Exportación en formato KMZ con iconos offline integrados",
+            "desc": "Nueva opción de exportación en archivo comprimido .kmz que empaqueta el trazado junto con los iconos SVG locales de indicaciones de giro, glorietas y POIs personalizados para su visualización completa sin conexión en OruxMaps y visores compatibles.",
+            "icon": "ui-icons/fi-rr-file-download.svg"
         },
         {
             "title": "POIs integrables en el trazado de la ruta",

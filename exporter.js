@@ -459,6 +459,31 @@ const RouteExporter = {
     },
 
     // ==== 3. GENERADORES DE ARCHIVO ====
+        // Devuelve solo los puntos de ruta que NO sean ya un POI (evita duplicados entre carpetas/wpts)
+    getPureRouteWaypoints(planner) {
+        if (!Array.isArray(planner.points) || planner.points.length === 0) return [];
+        const poiMgr = window.PoiManager || (typeof PoiManager !== "undefined" ? PoiManager : null);
+        const pois = (poiMgr && Array.isArray(poiMgr.pois)) ? poiMgr.pois : [];
+        if (pois.length === 0) return planner.points;
+
+        const poiIds = new Set(pois.map(poi => String(poi.id)));
+
+        return planner.points.filter((pt) => {
+            if (pt.poiId !== undefined && pt.poiId !== null && poiIds.has(String(pt.poiId))) {
+                return false;
+            }
+            // Respaldo por coincidencia exacta de coordenadas y nombre si no tuviera poiId
+            const isSameAsPoi = pois.some((poi) =>
+                Array.isArray(poi.coords) &&
+                Array.isArray(pt.coords) &&
+                Math.abs(poi.coords[0] - pt.coords[0]) < 1e-6 &&
+                Math.abs(poi.coords[1] - pt.coords[1]) < 1e-6 &&
+                (poi.name || "").trim() === (pt.name || "").trim()
+            );
+            return !isSameAsPoi;
+        });
+    },
+
     buildKmlHierarchical(filename, planner, isKmz = false) {
         const docTitle = filename.replace(/\.(kml|kmz)$/i, '');
         let kml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
@@ -499,10 +524,11 @@ const RouteExporter = {
             });
         }
 
-        if (planner.points && planner.points.length > 0) {
+               const routeWaypoints = this.getPureRouteWaypoints(planner);
+        if (routeWaypoints.length > 0) {
             kml += `  <Folder>\n`;
             kml += `    <name><![CDATA[Waypoints de Ruta]]></name>\n`;
-            planner.points.forEach((p, idx) => {
+            routeWaypoints.forEach((p, idx) => {
                 const puntoName = p.name || (`Punto ${idx + 1}`);
                 kml += `    <Placemark>\n`;
                 kml += `      <name><![CDATA[${puntoName}]]></name>\n`;
@@ -513,6 +539,7 @@ const RouteExporter = {
             });
             kml += `  </Folder>\n`;
         }
+
 
         if (turnHints.length > 0) {
             kml += `  <Folder>\n`;
@@ -640,14 +667,16 @@ const RouteExporter = {
         gpx += `    <time>${new Date().toISOString()}</time>\n`;
         gpx += `  </metadata>\n`;
 
-        if (planner.points && planner.points.length > 0) {
-            planner.points.forEach((p, idx) => {
+               const routeWaypoints = this.getPureRouteWaypoints(planner);
+        if (routeWaypoints.length > 0) {
+            routeWaypoints.forEach((p, idx) => {
                 gpx += `  <wpt lat="${p.coords[1]}" lon="${p.coords[0]}">\n`;
                 if (p.coords[2] !== undefined) gpx += `    <ele>${p.coords[2]}</ele>\n`;
                 gpx += `    <name><![CDATA[${p.name || ('Punto ' + (idx + 1))}]]></name>\n`;
                 gpx += `  </wpt>\n`;
             });
         }
+
 
         if (this.includeTurnIndicators()) {
             const turnHints = this.extractRouteTurnHints(planner);
