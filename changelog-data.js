@@ -1,11 +1,16 @@
 window.PLANNER_CHANGELOG_DATA = {
-    "version": "V1.6",
+    "version": "V1.6.1",
     "title": "Novedades en OtroMundo",
     "sections": [
         {
             "isHeader": true,
-            "title": "V1.6 (03/12/26) - Novedades",
+            "title": "V1.6 (04/12/26) - Novedades",
             "icon": "ui-icons/fi-rr-star.svg"
+        },
+        {
+            "title": "Nuevo modal de configuración para Descargar y Compartir",
+            "desc": "Al descargar o compartir una ruta se abre una ventana unificada donde elegir formato (KMZ, KML o GPX), personalizar el nombre del archivo, título y carpetas jerárquicas, activar o desactivar indicaciones de giro y POIs guardados mediante interruptores deslizantes con contador en tiempo real y conservar tus preferencias entre sesiones.",
+            "icon": "ui-icons/fi-rr-file-download.svg"
         },
         {
             "title": "Explorador de POIs de OpenStreetMap (Nominatim)",
