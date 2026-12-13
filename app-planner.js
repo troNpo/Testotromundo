@@ -106,12 +106,18 @@ const RoutePlanner = {
     isTouchAddEnabled: false,
     activeTab: 'points',
     segments: [],
+    //   Unión de tramos (ver 'Tramos unidos y fijados'): estado de la barra del panel Segmentos.
+    segSelectMode: false,      // true = se pueden marcar tramos con casillas
+    selectedSegs: new Set(),   // índices de tramos marcados
+    mergeChoice: null,         // { from, to } cuando hay perfiles distintos y se espera elegir uno
+    _mergeUndo: null,          // copia previa a la última unión (para 'Deshacer')
     isDraggingMarker: false,
     _cursorMarker: null,
     _segmentMarkers: [],
     _minMaxMarkers: [],
     circularManager: null,
     actionsManager: null,
+    statsManager: null,   // modo Estadísticas y Análisis (route-stats-manager.js)
 
     // ------------------------------------------------------------------
     // SECCIÓN A: Inicio
@@ -132,6 +138,15 @@ const RoutePlanner = {
         this.circularManager = new CircularRouteManager(this);
         this.actionsManager = new RouteActionsManager(this);
         this.actionsManager.init();
+
+        // Estadísticas y Análisis de Ruta (pantalla dividida con edición congelada).
+        if (typeof RouteStatsManager === 'function') {
+            this.statsManager = new RouteStatsManager(this);
+            document.getElementById('planner-stats-analysis-card')?.addEventListener('click', () => {
+                document.getElementById('side-panel-planner-options')?.classList.remove('active');
+                this.statsManager.open();
+            });
+        }
 
         // Fuerza un redimensionado del mapa tras el primer pintado (evita huecos si el contenedor cambió de tamaño).
         setTimeout(() => {
@@ -809,6 +824,12 @@ const RoutePlanner = {
         window.history.pushState({ page: 'planner' }, '', window.location.href);
 
         window.addEventListener('popstate', () => {
+            // En modo análisis, 'atrás' vuelve a la edición en lugar de salir de la app.
+            if (this.statsManager && this.statsManager.isOpen) {
+                this.statsManager.close();
+                window.history.pushState({ page: 'planner' }, '', window.location.href);
+                return;
+            }
             const now = Date.now();
 
             if (now - lastBackPressTime < BACK_PRESS_INTERVAL) {
@@ -944,6 +965,7 @@ const RoutePlanner = {
 
         // Clic izquierdo: añade un punto (o elige el inicio de una ruta circular). Se ignora justo tras arrastrar un marcador.
         map.on('click', (e) => {
+            if (this.statsManager && this.statsManager.isOpen) return; // edición congelada en modo análisis
             if (this.circularManager && this.circularManager.isSelectingStart) {
                 this.circularManager.handleMapClick(e.lngLat);
                 return;
@@ -962,6 +984,7 @@ const RoutePlanner = {
 
         // Clic derecho: inserta un punto intermedio en el tramo más cercano.
         map.on('contextmenu', (e) => {
+            if (this.statsManager && this.statsManager.isOpen) return; // edición congelada en modo análisis
             const panel = document.getElementById("route-planner-bottom-panel");
             if (!panel || panel.style.display === "none") return;
             this.insertIntermediatePoint(e.lngLat);
@@ -971,6 +994,7 @@ const RoutePlanner = {
         //   Espacio ...... añade un punto en la posición del ratón (o en el centro del mapa).
         //   Ctrl/Cmd + Z . elimina el último punto.
         document.addEventListener('keydown', (e) => {
+            if (this.statsManager && this.statsManager.isOpen) return; // edición congelada en modo análisis
             const activeTag = document.activeElement?.tagName;
             if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return;
 
@@ -1000,6 +1024,7 @@ const RoutePlanner = {
         let startTouchCoord = null;
 
         mapContainer.addEventListener('touchstart', (e) => {
+            if (this.statsManager && this.statsManager.isOpen) return; // edición congelada en modo análisis
             if (!this.isTouchAddEnabled) return;
             const panel = document.getElementById("route-planner-bottom-panel");
             if (!panel || panel.style.display === "none" || e.touches.length !== 1) return;
@@ -1097,6 +1122,29 @@ const RoutePlanner = {
         this.calcularRutaBRouter();
     },
 
+    // ¿Los tramos (segments[i].coordinates) describen exactamente la ruta 'route'? Solo es así cuando se calculó por
+    // tramos (modo B): cada tramo trae su traza y, unidas (sin repetir el punto de enlace), igualan la ruta.
+    // Con alternativas (modo A) los tramos no tienen traza, y entonces la ruta se dibuja entera.
+    segmentsMatchRoute(route) {
+        const coords = route && route.coordinates;
+        if (!Array.isArray(coords) || coords.length < 2) return false;
+        const n = this.points.length - 1;
+        if (n < 1 || this.segments.length < n) return false;
+
+        let total = 0;
+        for (let i = 0; i < n; i++) {
+            const c = this.segments[i] && this.segments[i].coordinates;
+            if (!Array.isArray(c) || c.length < 2) return false;
+            total += c.length - (i > 0 ? 1 : 0);
+        }
+        if (total !== coords.length) return false;
+
+        const same = (a, b) => Array.isArray(a) && Array.isArray(b) && Math.abs(a[0] - b[0]) < 1e-6 && Math.abs(a[1] - b[1]) < 1e-6;
+        const first = this.segments[0].coordinates;
+        const last = this.segments[n - 1].coordinates;
+        return same(first[0], coords[0]) && same(last[last.length - 1], coords[coords.length - 1]);
+    },
+
     // Mantiene segments sincronizado con points: crea tramos que falten (heredando color y perfil actual)
     // o recorta los que sobren.
     syncSegmentsArray() {
@@ -1115,6 +1163,474 @@ const RoutePlanner = {
         if (this.segments.length > expectedCount) {
             this.segments = this.segments.slice(0, expectedCount);
         }
+    },
+
+    // Lista de perfiles agrupados (selector de cada tramo y de la barra de unión). Al añadir un perfil nuevo hay que
+    // añadirlo aquí (y en formatBRouterTime, updateDefaultProfileStatus y el HTML).
+    getProfileGroups() {
+        return [
+            {
+                label: "Senderismo",
+                options: [
+                    { value: "hiking-mountain", label: "Montaña estándar" },
+                    { value: "hiking-beta", label: "Senderos técnicos (Beta)" }
+                ]
+            },
+            {
+                label: "Trekking",
+                options: [
+                    { value: "trekking", label: "Estándar" },
+                    { value: "safety", label: "Seguro / Carril bici" },
+                    { value: "trekking-nosteps", label: "Sin escaleras" },
+                    { value: "trekking-steep", label: "Pendientes fuertes" },
+                    { value: "trekking-ignore-cr", label: "Ignorar rutas ciclistas" }
+                ]
+            },
+            {
+                label: "Bici de montaña y gravel",
+                options: [
+                    { value: "mtb", label: "MTB" },
+                    { value: "gravel", label: "Gravel" }
+                ]
+            },
+           {
+    label: "Ciclismo de carretera",
+    options: [
+        { value: "fastbike", label: "Carretera rápida estándar" },
+        { value: "fastbike-lowtraffic", label: "Carretera poco tráfico" },
+        { value: "fastbike-verylowtraffic", label: "Carretera tráfico muy bajo" },
+        { value: "shortest", label: "Carretera más corta" },
+        { value: "vm-forum-velomobile-schnell", label: "Velomóvil rápido" },
+        { value: "vm-forum-liegerad-schnell", label: "Bicicleta reclinada rápida" }
+    ]
+},
+
+            {
+                label: "Coche y ciclomotor",
+                options: [
+                    { value: "car-fast", label: "Coche rápido" },
+                    { value: "car-eco", label: "Coche económico" },
+                    { value: "car-vario", label: "Coche equilibrado" },
+                    { value: "moped", label: "Ciclomotor" }
+                ]
+            },
+            {
+                label: "Manual",
+                options: [
+                    { value: "manual-straight", label: "Punto a punto (Recto)" }
+                ]
+            }
+        ];
+    },
+
+    // Nombre legible de un perfil (para el selector de la unión). Si no está en la lista se devuelve tal cual.
+    getProfileLabel(value) {
+        if (value === 'original-track') return 'Track original';
+        for (const g of this.getProfileGroups()) {
+            const o = g.options.find(x => x.value === value);
+            if (o) return o.label;
+        }
+        return value;
+    },
+
+    // ------------------------------------------------------------------
+    // Tramos unidos y fijados
+    // ------------------------------------------------------------------
+    // Al unir tramos contiguos el resultado es UN tramo 'fijado' (locked) que conserva la geometría que ya tenían:
+    //   coordinates ..... traza concatenada (sin repetir el vértice de empalme)
+    //   voiceHints ...... indicaciones con los índices ya desplazados a la traza unida
+    //   travelTime ...... suma de tiempos de BRouter de los tramos unidos (0 = se estima por distancia)
+    //   merged / locked . true
+    //   lockedFrom/To ... extremos [lng, lat] en el momento de unir
+    //   lockedProfile ... perfil en el momento de unir
+    // Un tramo está fijado SOLO mientras sus extremos y su perfil sigan siendo los de la unión (isSegmentLocked):
+    // si se mueve un extremo o se cambia el perfil deja de estarlo y se recalcula con BRouter con normalidad.
+    // No hay que "limpiar" nada al arrastrar puntos: la comprobación se hace en cada cálculo.
+    _sameXY(a, b) {
+        return Array.isArray(a) && Array.isArray(b) && Math.abs(a[0] - b[0]) < 1e-6 && Math.abs(a[1] - b[1]) < 1e-6;
+    },
+
+    _segmentLockShape(seg) {
+        return !!(seg && seg.locked && Array.isArray(seg.coordinates) && seg.coordinates.length >= 2
+            && Array.isArray(seg.lockedFrom) && Array.isArray(seg.lockedTo) && seg.lockedProfile === seg.profile);
+    },
+
+    // ¿El tramo i sigue fijado (mismos extremos y mismo perfil que al unirlo)?
+    isSegmentLocked(i) {
+        const seg = this.segments[i];
+        const a = this.points[i], b = this.points[i + 1];
+        if (!a || !b || !this._segmentLockShape(seg)) return false;
+        return this._sameXY(seg.lockedFrom, a.coords) && this._sameXY(seg.lockedTo, b.coords);
+    },
+
+    hasLockedSegments() {
+        return this.segments.some((_, i) => this.isSegmentLocked(i));
+    },
+
+    // Si se añadió/borró un punto ANTES de un tramo fijado, los tramos se desalinean respecto a los puntos
+    // (syncSegmentsArray recorta por el final). Se recoloca cada tramo fijado en el hueco cuyos extremos coinciden.
+    realignLockedSegments() {
+        const used = new Set();
+        for (let i = 0; i < this.points.length - 1; i++) {
+            if (this.isSegmentLocked(i)) { used.add(this.segments[i]); continue; }
+            const j = this.segments.findIndex((sg, k) => k !== i && !used.has(sg) && this._segmentLockShape(sg)
+                && this._sameXY(sg.lockedFrom, this.points[i].coords) && this._sameXY(sg.lockedTo, this.points[i + 1].coords));
+            if (j >= 0) {
+                const L = this.segments[j];
+                this.segments[j] = this.segments[i];
+                this.segments[i] = L;
+                used.add(L);
+            }
+        }
+        // Un tramo que ya no encaja en ningún hueco (se movió un extremo o cambió su perfil) pierde el bloqueo para siempre:
+        // su traza se va a recalcular, y si luego se deshiciera el cambio no debe reactivarse con la traza nueva.
+        this.segments.forEach((sg, i) => {
+            if (sg && sg.locked && !this.isSegmentLocked(i)) {
+                delete sg.locked; delete sg.merged;
+                delete sg.lockedFrom; delete sg.lockedTo; delete sg.lockedProfile;
+            }
+        });
+        this.renumberDefaultSegmentNames();
+    },
+
+    // Los tramos con nombre automático ("Tramo N") se renumeran según su posición; los renombrados no se tocan.
+    renumberDefaultSegmentNames() {
+        this.segments.forEach((sg, i) => {
+            if (sg && typeof sg.name === 'string' && /^Tramo \d+$/.test(sg.name)) sg.name = `Tramo ${i + 1}`;
+        });
+    },
+
+    // Perfiles distintos presentes en los tramos from..to (en orden de aparición).
+    getRangeProfiles(from, to) {
+        const out = [];
+        for (let i = from; i <= to; i++) {
+            const pr = this.segments[i]?.profile || this.profile;
+            if (!out.includes(pr)) out.push(pr);
+        }
+        return out;
+    },
+
+    // Longitud (m) de la traza de un tramo; sirve para proponer como perfil por defecto el del tramo más largo.
+    _segmentLengthM(seg) {
+        const c = seg && seg.coordinates;
+        if (!Array.isArray(c)) return 0;
+        let d = 0;
+        for (let j = 0; j < c.length - 1; j++) d += this.haversine(c[j][1], c[j][0], c[j + 1][1], c[j + 1][0]);
+        return d;
+    },
+
+    // Perfil con más metros acumulados dentro de from..to.
+    getDominantProfile(from, to) {
+        const acc = new Map();
+        for (let i = from; i <= to; i++) {
+            const pr = this.segments[i]?.profile || this.profile;
+            acc.set(pr, (acc.get(pr) || 0) + this._segmentLengthM(this.segments[i]));
+        }
+        let best = null, bestLen = -1;
+        acc.forEach((len, pr) => { if (len > bestLen) { best = pr; bestLen = len; } });
+        return best || this.profile;
+    },
+
+    // Construye la geometría unida de los tramos from..to sin llamar a BRouter. Devuelve
+    // { coordinates, voiceHints, travelTime } o { error } con el motivo por el que no se puede.
+    getMergeBlock(from, to) {
+        const n = this.points.length - 1;
+        if (!(from >= 0 && to < n && to > from)) return { error: "Marca al menos dos tramos contiguos" };
+        if (this.routeStale || (this._pendingCalcs || 0) > 0) return { error: "Espera a que termine el cálculo de la ruta" };
+
+        const whole = from === 0 && to === n - 1;
+        let time = 0;
+        for (let i = from; i <= to; i++) time += this.segments[i]?.travelTime || 0;
+
+        if (this.segmentsMatchRoute(this.currentRouteData)) {
+            const coords = [];
+            const hints = [];
+            for (let i = from; i <= to; i++) {
+                const c = this.segments[i].coordinates;
+                const startOffset = coords.length;
+                if (i > from) coords.push(...c.slice(1)); else coords.push(...c);
+                const hs = this.segments[i].voiceHints;
+                if (Array.isArray(hs)) {
+                    hs.forEach(h => {
+                        if (!Array.isArray(h) || h.length < 2) return;
+                        const local = parseInt(h[0], 10);
+                        const idx = i === from ? local : startOffset + Math.max(0, local - 1);
+                        hints.push([idx, h[1], ...h.slice(2)]);
+                    });
+                }
+            }
+            return { coordinates: coords, voiceHints: hints, travelTime: time };
+        }
+
+        // Ruta calculada con alternativas (los tramos no tienen traza propia): solo se puede unir TODA la ruta.
+        const rd = this.currentRouteData;
+        if (whole && rd && Array.isArray(rd.coordinates) && rd.coordinates.length >= 2) {
+            return {
+                coordinates: rd.coordinates,
+                voiceHints: Array.isArray(rd.voiceHints) ? rd.voiceHints.map(h => (Array.isArray(h) ? [...h] : h)) : [],
+                travelTime: time
+            };
+        }
+        return { error: "Con alternativas activas solo se puede unir toda la ruta" };
+    },
+
+    // ¿Los índices (Set o array) son tramos contiguos (2 o más)?
+    areSegmentsContiguous(indices) {
+        const a = [...indices].sort((x, y) => x - y);
+        return a.length >= 2 && a[a.length - 1] - a[0] + 1 === a.length;
+    },
+
+    // Une los tramos from..to en uno solo SIN recalcular. opts.profile = perfil del tramo unido (por defecto el del primero).
+    // Elimina los puntos intermedios (los POIs vinculados siguen en el mapa: PoiManager los desvincula al repintar).
+    // Guarda una copia para 'Deshacer'. Devuelve true si se unió.
+    mergeSegments(from, to, opts = {}) {
+        const block = this.getMergeBlock(from, to);
+        if (block.error) { this.showToast(block.error); return false; }
+
+        const profile = opts.profile || this.segments[from]?.profile || this.profile;
+        const removed = this.points.slice(from + 1, to + 1);
+        const linkedCount = removed.filter(p => p && p.linkedPoiId).length;
+
+        // Copia previa (los arrays de coordenadas se sustituyen, no se modifican, así que basta copia superficial)
+        const pm = window.PoiManager;
+        const linkedIds = this.points.map(p => p.linkedPoiId).filter(Boolean);
+        this._mergeUndo = {
+            points: this.points.map(p => ({ ...p, coords: [...p.coords] })),
+            segments: this.segments.map(sg => ({ ...sg })),
+            routesList: this.routesList,
+            currentRouteIndex: this.currentRouteIndex,
+            currentRouteData: this.currentRouteData,
+            routeStale: this.routeStale,
+            poiFlags: (pm && Array.isArray(pm.pois))
+                ? linkedIds.map(id => ({ id, asRoutePoint: !!(pm.pois.find(x => x.id === id)?.asRoutePoint) }))
+                : [],
+            removedCount: removed.length,
+            linkedCount,
+            sig: null,
+            expires: Date.now() + 8000
+        };
+
+        // Un cálculo de BRouter en vuelo pisaría el resultado: se invalida
+        this._calcToken = (this._calcToken || 0) + 1;
+
+        const first = this.segments[from];
+        const a = this.points[from].coords;
+        const b = this.points[to + 1].coords;
+        const merged = {
+            name: first.name,
+            color: first.color,
+            profile,
+            coordinates: block.coordinates,
+            voiceHints: block.voiceHints,
+            travelTime: block.travelTime,
+            merged: true,
+            locked: true,
+            lockedFrom: [a[0], a[1]],
+            lockedTo: [b[0], b[1]],
+            lockedProfile: profile
+        };
+
+        this.points.splice(from + 1, to - from);
+        this.segments.splice(from, to - from + 1, merged);
+        this.renumberDefaultSegmentNames();
+
+        // Alternativas (solo con 'toda la ruta' calculada en modo A): se conserva únicamente la activa
+        if (Array.isArray(this.routesList) && this.routesList.length > 1) {
+            this.routesList = [this.routesList[this.currentRouteIndex] || this.routesList[0]];
+            this.currentRouteIndex = 0;
+        }
+
+        this.segSelectMode = false;
+        this.selectedSegs = new Set();
+        this.mergeChoice = null;
+
+        this.refreshAutoPointNames();
+        this.refreshPointsOutOfRangeState();
+        // Repinta ruta, marcadores (PoiManager desvincula aquí los POIs quitados), etiquetas, máx/mín y gráfica
+        this.activateRouteVariant(this.currentRouteIndex);
+        this.updateAltButtonVisibility();
+        this.updateDynamicCursorLine();
+
+        this._mergeUndo.sig = this._stateSignature();
+        clearTimeout(this._mergeUndoTimer);
+        this._mergeUndoTimer = setTimeout(() => {
+            this._mergeUndo = null;
+            document.querySelectorAll('.merge-undo-bar').forEach(el => el.remove());
+        }, 8000);
+
+        this.renderActiveDrawerTab();
+        this.showToast(`Tramos unidos · ${removed.length} punto(s) intermedio(s) eliminados`
+            + (linkedCount > 0 ? " (los POIs se conservan)" : ""));
+        return true;
+    },
+
+    // Firma del estado actual de puntos y tramos: 'Deshacer' solo se permite si no ha cambiado desde la unión.
+    _stateSignature() {
+        return this.points.map(p => `${p.coords[0]},${p.coords[1]}`).join(';') + '|'
+            + this.segments.map(sg => `${sg.profile}${sg.locked ? 'L' : ''}`).join(',');
+    },
+
+    // Barra "Tramos unidos · Deshacer" (8 s). Devuelve null si ya no procede.
+    buildMergeUndoBar() {
+        const u = this._mergeUndo;
+        if (!u || Date.now() > u.expires || u.sig !== this._stateSignature()) return null;
+        const bar = document.createElement('div');
+        bar.className = 'merge-undo-bar';
+        bar.style.cssText = `
+            display: flex; align-items: center; justify-content: space-between; gap: 8px;
+            background: rgba(0,229,255,0.10); border: 1px solid rgba(0,229,255,0.35);
+            border-radius: 9px; padding: 7px 10px; flex-shrink: 0;
+        `;
+        bar.innerHTML = `
+            <span style="font-size: 0.76rem; color: #fff;">Tramos unidos · ${u.removedCount} punto(s) quitados${u.linkedCount > 0 ? ' (POIs conservados)' : ''}</span>
+            <button type="button" class="merge-undo-btn" style="background: #00e5ff; color: #121212; border: none; border-radius: 6px; padding: 5px 10px; font-size: 0.74rem; font-weight: bold; cursor: pointer; flex-shrink: 0;">Deshacer</button>
+        `;
+        bar.querySelector('.merge-undo-btn').addEventListener('click', (e) => { e.stopPropagation(); this.undoMerge(); });
+        return bar;
+    },
+
+    // Restaura puntos, tramos y ruta anteriores a la última unión, sin ninguna llamada de red.
+    undoMerge() {
+        const u = this._mergeUndo;
+        if (!u) return;
+        if (Date.now() > u.expires || u.sig !== this._stateSignature()) {
+            this._mergeUndo = null;
+            this.showToast("No se puede deshacer: la ruta ha cambiado");
+            this.renderActiveDrawerTab();
+            return;
+        }
+        clearTimeout(this._mergeUndoTimer);
+        this._calcToken = (this._calcToken || 0) + 1;
+        this.points = u.points.map(p => ({ ...p, coords: [...p.coords] }));
+        this.segments = u.segments.map(sg => ({ ...sg }));
+        this.routesList = u.routesList;
+        this.currentRouteIndex = u.currentRouteIndex;
+        this.currentRouteData = u.currentRouteData;
+        this.routeStale = u.routeStale;
+
+        // Los POIs vinculados que la unión había desvinculado vuelven a ser punto de ruta (antes de repintar)
+        const pm = window.PoiManager;
+        if (pm && Array.isArray(pm.pois)) {
+            u.poiFlags.forEach(f => { const poi = pm.pois.find(x => x.id === f.id); if (poi) poi.asRoutePoint = f.asRoutePoint; });
+        }
+        this._mergeUndo = null;
+        this.segSelectMode = false;
+        this.selectedSegs = new Set();
+        this.mergeChoice = null;
+
+        this.refreshPointsOutOfRangeState();
+        if (this.routesList[this.currentRouteIndex]) this.activateRouteVariant(this.currentRouteIndex);
+        else this.renderMarkers();
+        this.updateAltButtonVisibility();
+        this.updateDynamicCursorLine();
+        if (pm && typeof pm.saveToStorage === 'function') pm.saveToStorage();
+        this.renderActiveDrawerTab();
+        this.showToast("Unión deshecha");
+    },
+
+    // Barra superior del panel Segmentos: Seleccionar / Unir todos, o modo selección con 'Unir (N)',
+    // o el selector de perfil cuando los tramos a unir tienen perfiles distintos.
+    renderSegmentsToolbar(container) {
+        const undoBar = this.buildMergeUndoBar();
+        if (undoBar) container.appendChild(undoBar);
+
+        if (this.segments.length < 2) {
+            this.segSelectMode = false;
+            this.selectedSegs = new Set();
+            this.mergeChoice = null;
+            return;
+        }
+        this.selectedSegs = new Set([...this.selectedSegs].filter(i => i < this.segments.length));
+        if (this.mergeChoice && this.mergeChoice.to >= this.segments.length) this.mergeChoice = null;
+
+        const bar = document.createElement('div');
+        bar.style.cssText = `
+            display: flex; flex-direction: column; gap: 6px;
+            background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08);
+            border-radius: 9px; padding: 6px 9px; flex-shrink: 0;
+        `;
+        const row = () => {
+            const r = document.createElement('div');
+            r.style.cssText = 'display: flex; align-items: center; justify-content: space-between; gap: 6px;';
+            return r;
+        };
+        const btn = (label, kind, onClick, disabled = false) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.innerText = label;
+            const bg = kind === 'primary' ? '#00e5ff' : 'rgba(255,255,255,0.1)';
+            const fg = kind === 'primary' ? '#121212' : '#ddd';
+            b.style.cssText = `background: ${bg}; color: ${fg}; border: none; border-radius: 6px; padding: 5px 10px; font-size: 0.74rem; font-weight: bold; cursor: ${disabled ? 'default' : 'pointer'}; opacity: ${disabled ? '0.4' : '1'}; flex-shrink: 0;`;
+            b.disabled = disabled;
+            b.addEventListener('click', (e) => { e.stopPropagation(); if (!disabled) onClick(); });
+            return b;
+        };
+        const note = (text, color = '#aaa') => {
+            const d = document.createElement('div');
+            d.style.cssText = `font-size: 0.7rem; color: ${color};`;
+            d.innerText = text;
+            return d;
+        };
+        const redraw = () => this.renderSegmentsListDrawer();
+
+        // Pide perfil si hay más de uno; si no, une al instante
+        const requestMerge = (from, to) => {
+            if (this.getRangeProfiles(from, to).length > 1) { this.mergeChoice = { from, to }; redraw(); }
+            else this.mergeSegments(from, to);
+        };
+
+        if (this.mergeChoice) {
+            const { from, to } = this.mergeChoice;
+            const profiles = this.getRangeProfiles(from, to);
+            const r1 = row();
+            const t = document.createElement('span');
+            t.style.cssText = 'font-size: 0.74rem; font-weight: bold; color: #ffb300;';
+            t.innerText = 'Perfiles distintos → asignar al tramo unido:';
+            r1.appendChild(t);
+            const r2 = row();
+            const sel = document.createElement('select');
+            sel.style.cssText = `
+                background: rgba(18,18,20,0.9); color: #00e5ff; border: 1px solid rgba(0,229,255,0.3);
+                border-radius: 6px; padding: 3px 6px; font-size: 0.75rem; outline: none; flex: 1 1 0; min-width: 0;
+            `;
+            const dominant = this.getDominantProfile(from, to);
+            profiles.forEach(pr => {
+                const o = document.createElement('option');
+                o.value = pr;
+                o.innerText = this.getProfileLabel(pr);
+                if (pr === dominant) o.selected = true;
+                sel.appendChild(o);
+            });
+            ['click', 'focus', 'touchstart', 'pointerdown'].forEach(evt => sel.addEventListener(evt, (e) => e.stopPropagation()));
+            const actions = document.createElement('div');
+            actions.style.cssText = 'display: flex; gap: 5px; flex-shrink: 0;';
+            actions.appendChild(btn('Confirmar unión', 'primary', () => this.mergeSegments(from, to, { profile: sel.value })));
+            actions.appendChild(btn('Cancelar', 'ghost', () => { this.mergeChoice = null; redraw(); }));
+            r2.appendChild(sel);
+            r2.appendChild(actions);
+            bar.appendChild(r1);
+            bar.appendChild(r2);
+            bar.appendChild(note('El trazado no cambia; el perfil solo se guarda por si luego se recalcula.'));
+        } else if (this.segSelectMode) {
+            const sel = [...this.selectedSegs].sort((x, y) => x - y);
+            const ok = this.areSegmentsContiguous(sel);
+            const r1 = row();
+            r1.appendChild(btn('Cancelar', 'ghost', () => { this.segSelectMode = false; this.selectedSegs = new Set(); redraw(); }));
+            const cnt = document.createElement('span');
+            cnt.style.cssText = 'font-size: 0.74rem; color: #ccc; flex: 1; text-align: center;';
+            cnt.innerText = `${sel.length} marcado(s)`;
+            r1.appendChild(cnt);
+            r1.appendChild(btn(`Unir (${sel.length})`, 'primary', () => requestMerge(sel[0], sel[sel.length - 1]), !ok));
+            bar.appendChild(r1);
+            if (sel.length >= 2 && !ok) bar.appendChild(note('Marca tramos contiguos', '#ffb300'));
+            else if (sel.length < 2) bar.appendChild(note('Marca 2 o más tramos seguidos'));
+        } else {
+            const r1 = row();
+            r1.appendChild(btn('Seleccionar', 'ghost', () => { this.segSelectMode = true; this.selectedSegs = new Set(); redraw(); }));
+            r1.appendChild(btn('Unir todos', 'primary', () => requestMerge(0, this.segments.length - 1)));
+            bar.appendChild(r1);
+        }
+        container.appendChild(bar);
     },
 
     // Pone nombres automáticos a los puntos sin nombre personalizado: Inicio, Punto de paso N y Final.
@@ -1185,6 +1701,7 @@ const RoutePlanner = {
                 this.calcularRutaBRouter();
                 this.renderMarkers();
             } else {
+                this.routeStale = false;
                 this.clearRoute();
                 this.routesList = [];
                 this.currentRouteIndex = 0;
@@ -1283,7 +1800,42 @@ const RoutePlanner = {
         }
     },
 
+    // Petición a BRouter con control de ráfagas: máximo 4 a la vez (cola) y UN reintento tras 1,2 s si el servidor
+    // limita (403/429/5xx) o la red falla. Devuelve el JSON o lanza un error con e.throttled = true cuando el fallo
+    // es de servidor/red (no de contenido), para distinguirlo de un 'no hay ruta'.
+    async fetchBRouterJson(url) {
+        this._brQueue = this._brQueue || { active: 0, waiting: [] };
+        const q = this._brQueue;
+        if (q.active >= 4) await new Promise(r => q.waiting.push(r));
+        q.active++;
+        try {
+            for (let attempt = 0; attempt < 2; attempt++) {
+                try {
+                    const res = await fetch(url);
+                    if (res.status === 403 || res.status === 429 || res.status >= 500) {
+                        const err = new Error(`HTTP ${res.status}`);
+                        err.throttled = true;
+                        throw err;
+                    }
+                    return await res.json();
+                } catch (e) {
+                    if (e && e.name === "SyntaxError") throw e; // respuesta no JSON con HTTP 200: no se reintenta
+                    if (e && e.throttled === undefined) e.throttled = true; // fallo de red
+                    if (attempt === 1) throw e;
+                    await new Promise(r => setTimeout(r, 1200));
+                }
+            }
+        } finally {
+            q.active--;
+            const next = q.waiting.shift();
+            if (next) next();
+        }
+    },
+
     // calcularRutaBRouter(): calcula la ruta completa y actualiza la interfaz.
+    // Cada llamada lleva un número (this._calcToken): si mientras esperaba a BRouter se lanza otro cálculo,
+    // el resultado antiguo se descarta. Si BRouter falla (403/red) NO se sustituye una ruta buena por líneas
+    // rectas: se conserva la anterior y se avisa.
     // Tiene DOS modos:
     //   A) Alternativas (maxAlternatives > 0, todos los tramos con el mismo perfil y no manual):
     //      una única petición con todos los puntos, repetida para cada alternativa.
@@ -1295,6 +1847,15 @@ const RoutePlanner = {
     async calcularRutaBRouter() {
         if (this.points.length < 2) return;
         this.syncSegmentsArray();
+        this.realignLockedSegments();
+        const token = this._calcToken = (this._calcToken || 0) + 1;
+        const isStale = () => token !== this._calcToken;
+        const hadGoodRoute = Array.isArray(this.routesList) && this.routesList.length > 0;
+
+        // 'routeStale' = la ruta mostrada/exportable no corresponde aún a los puntos actuales (cálculo en curso o fallido).
+        // Solo se desactiva cuando un cálculo se aplica con éxito. '_pendingCalcs' permite esperar al cálculo (waitForCalc).
+        this.routeStale = true;
+        this._pendingCalcs = (this._pendingCalcs || 0) + 1;
 
         try {
             const firstProfile = this.segments[0]?.profile || this.profile;
@@ -1302,24 +1863,25 @@ const RoutePlanner = {
             const isManual = firstProfile === "manual-straight";
 
             // --- MODO A: ruta única con alternativas ---
-            if (this.maxAlternatives > 0 && allSameProfile && !isManual) {
+            // Con tramos unidos/fijados NO se usa el modo A: pediría la ruta entera y cambiaría su trazado.
+            if (this.maxAlternatives > 0 && allSameProfile && !isManual && !this.hasLockedSegments()) {
                 const lonlatsStr = this.points.map(p => `${p.coords[0]},${p.coords[1]}`).join('|');
                 const altPromises = [];
 
                 for (let altIdx = 0; altIdx <= this.maxAlternatives; altIdx++) {
                     const url = `https://brouter.de/brouter?lonlats=${lonlatsStr}&profile=${firstProfile}&alternativeidx=${altIdx}&turnInstructionMode=6&format=geojson`;
                     altPromises.push(
-                        fetch(url)
-                            .then(res => res.json())
+                        this.fetchBRouterJson(url)
                             .then(data => ({ altIdx, data }))
                             .catch(err => {
                                 console.warn(`No se pudo obtener la alternativa ${altIdx}:`, err);
-                                return null;
+                                return { altIdx, failed: true, throttled: !!(err && err.throttled) };
                             })
                     );
                 }
 
                 const results = await Promise.all(altPromises);
+                if (isStale()) return;
                 const validRoutes = [];
 
                 results.forEach((item) => {
@@ -1363,10 +1925,22 @@ const RoutePlanner = {
                 });
 
                 if (validRoutes.length > 0) {
+                    // En este modo los tramos no tienen traza propia: se borran las de un cálculo anterior (modo B)
+                    // para que nada las dibuje ni las exporte por error.
+                    this.segments.forEach(seg => { delete seg.coordinates; seg.voiceHints = []; });
                     this.routesList = validRoutes;
                     this.currentRouteIndex = 0;
+                    this.routeStale = false;
                     this.activateRouteVariant(0);
                     this.updateAltButtonVisibility();
+                    if (results.some(r => r && r.failed)) this.showToast("Alguna alternativa no se pudo calcular");
+                    return;
+                }
+
+                // Sin ninguna ruta por fallo del servidor: el modo por tramos fallaría igual. Se conserva lo que había.
+                if (results.some(r => r && r.throttled)) {
+                    this.showToast("BRouter no responde. Inténtalo de nuevo en unos segundos");
+                    if (!hadGoodRoute) console.warn("calcularRutaBRouter: sin ruta previa que conservar");
                     return;
                 }
             }
@@ -1378,6 +1952,18 @@ const RoutePlanner = {
                 const p1 = this.points[i].coords;
                 const p2 = this.points[i + 1].coords;
                 const segProfile = this.segments[i]?.profile || this.profile;
+
+                // Tramo unido y fijado (mismos extremos y perfil que al unirlo): se reutiliza su traza tal cual.
+                if (this.isSegmentLocked(i)) {
+                    const ls = this.segments[i];
+                    segmentFetchPromises.push(Promise.resolve({
+                        coordinates: ls.coordinates,
+                        travelTime: ls.travelTime || 0,
+                        profile: segProfile,
+                        voiceHints: Array.isArray(ls.voiceHints) ? ls.voiceHints.slice() : []
+                    }));
+                    continue;
+                }
 
                 // Tramo manual: se interpola una línea recta con un punto cada ~100 m (mínimo 2 pasos) y
                 // se estima el tiempo a 5 km/h. No lleva indicaciones de giro.
@@ -1411,9 +1997,23 @@ const RoutePlanner = {
                     // OJO: aquí hay una URL de BRouter (ver guía de mantenimiento al inicio del archivo).
                     const url = `https://brouter.de/brouter?lonlats=${p1[0]},${p1[1]}|${p2[0]},${p2[1]}&profile=${segProfile}&alternativeidx=0&turnInstructionMode=6&format=geojson`;
 
+                    // Caché de tramos ya calculados (mismos dos puntos y mismo perfil => mismo resultado).
+                    // Al borrar/mover un punto solo hay que pedir los tramos nuevos; el resto sale de aquí al instante.
+                    const segKey = `${p1[0]},${p1[1]}|${p2[0]},${p2[1]}|${segProfile}`;
+                    this._segCache = this._segCache || new Map();
+                    const cachedSeg = this._segCache.get(segKey);
+                    if (cachedSeg) {
+                        segmentFetchPromises.push(Promise.resolve({
+                            coordinates: cachedSeg.coordinates,
+                            travelTime: cachedSeg.travelTime,
+                            profile: segProfile,
+                            voiceHints: cachedSeg.voiceHints.slice()
+                        }));
+                        continue;
+                    }
+
                     segmentFetchPromises.push(
-                        fetch(url)
-                            .then(res => res.json())
+                        this.fetchBRouterJson(url)
                             .then(data => {
                                 const feature = data?.features?.[0];
                                 const coords = feature?.geometry?.coordinates || [p1, p2];
@@ -1422,6 +2022,12 @@ const RoutePlanner = {
 
                                 const voiceHints = Array.isArray(props.voicehints) ? props.voicehints : [];
 
+                                // Solo se guardan respuestas reales de BRouter (nunca el respaldo en línea recta).
+                                if (feature && coords.length >= 2) {
+                                    if (this._segCache.size >= 400) this._segCache.delete(this._segCache.keys().next().value);
+                                    this._segCache.set(segKey, { coordinates: coords, travelTime, voiceHints: voiceHints.slice() });
+                                }
+
                                 return {
                                     coordinates: coords,
                                     travelTime: travelTime,
@@ -1429,11 +2035,13 @@ const RoutePlanner = {
                                     voiceHints
                                 };
                             })
-                            .catch(() => ({
+                            .catch((err) => ({
                                 coordinates: [p1, p2],
                                 travelTime: 0,
                                 profile: segProfile,
-                                voiceHints: []
+                                voiceHints: [],
+                                failed: true,
+                                throttled: !!(err && err.throttled)
                             }))
                     );
                 }
@@ -1442,6 +2050,14 @@ const RoutePlanner = {
             // Espera a todos los tramos y los une en una sola traza. En cada tramo siguiente al primero se omite
             // el primer punto (coincide con el último del tramo anterior).
             const segmentResults = await Promise.all(segmentFetchPromises);
+            if (isStale()) return;
+
+            // Si algún tramo falló por servidor/red y ya había una ruta buena, no se pisa con líneas rectas.
+            if (hadGoodRoute && segmentResults.some(r => r.failed && r.throttled)) {
+                this.showToast("BRouter no responde. Se conserva la ruta anterior");
+                return;
+            }
+            const failedSegs = segmentResults.filter(r => r.failed).length;
 
             let combinedCoordinates = [];
             let totalDistM = 0;
@@ -1459,6 +2075,7 @@ const RoutePlanner = {
                 if (this.segments[idx]) {
                     this.segments[idx].coordinates = coords;
                     this.segments[idx].voiceHints = Array.isArray(segRes.voiceHints) ? segRes.voiceHints : [];
+                    this.segments[idx].travelTime = segRes.travelTime || 0; // se suma al unir tramos
                 }
 
                 const startOffsetForHints = coordOffset;
@@ -1531,15 +2148,28 @@ const RoutePlanner = {
             }];
 
             this.currentRouteIndex = 0;
+            this.routeStale = failedSegs > 0; // con tramos en línea recta por fallo, la ruta sigue sin estar al día
             this.activateRouteVariant(0);
             this.updateAltButtonVisibility();
 
-            if (anyOutOfRange) {
+            if (failedSegs > 0) {
+                this.showToast(`${failedSegs} tramo(s) sin calcular: se muestran en línea recta`);
+            } else if (anyOutOfRange) {
                 this.showToast("Punto fuera del camino");
             }
 
         } catch (e) {
             console.error("Error al calcular la ruta:", e);
+        } finally {
+            this._pendingCalcs = Math.max(0, (this._pendingCalcs || 1) - 1);
+        }
+    },
+
+    // Espera a que no quede ningún cálculo de ruta en curso (máx. 'timeoutMs'). Lo usa el exportador.
+    async waitForCalc(timeoutMs = 20000) {
+        const t0 = Date.now();
+        while ((this._pendingCalcs || 0) > 0 && Date.now() - t0 < timeoutMs) {
+            await new Promise(r => setTimeout(r, 100));
         }
     },
 
@@ -1911,7 +2541,10 @@ const RoutePlanner = {
             geometry: { type: 'LineString', coordinates: activeRoute.coordinates }
         };
 
-        if (this.routesList.length > 1) {
+        // Una sola línea cian para la ruta activa si hay alternativas o si los tramos no describen la ruta
+        // (con alternativas BRouter calcula la ruta completa y los tramos no traen traza: dibujarlos daba líneas
+        // rectas entre puntos, p. ej. un pentágono en la ruta circular).
+        if (this.routesList.length > 1 || !this.segmentsMatchRoute(activeRoute)) {
             const activeSourceId = 'active-alt-route-source';
             if (!map.getSource(activeSourceId)) {
                 map.addSource(activeSourceId, { type: 'geojson', data: activeGeojson });
@@ -1940,6 +2573,8 @@ const RoutePlanner = {
             this.syncSegmentsArray();
 
             if (this.segments.length > 0 && this.points.length >= 2) {
+                // clearRoute() borra hasta el mayor número de capas por tramo pintadas (no solo 20)
+                this._paintedSegCount = Math.max(this._paintedSegCount || 0, this.segments.length);
                 this.segments.forEach((seg, sIdx) => {
                     const pStart = this.points[sIdx]?.coords;
                     const pEnd = this.points[sIdx + 1]?.coords;
@@ -2025,7 +2660,8 @@ const RoutePlanner = {
                 if (map.getSource(`inactive-alt-source-${i}`)) map.removeSource(`inactive-alt-source-${i}`);
             }
 
-            for (let i = 0; i < 20; i++) {
+            const segLayerCount = Math.max(20, this._paintedSegCount || 0);
+            for (let i = 0; i < segLayerCount; i++) {
                 if (map.getLayer(`active-segment-solid-${i}`)) map.removeLayer(`active-segment-solid-${i}`);
                 if (map.getLayer(`active-segment-casing-${i}`)) map.removeLayer(`active-segment-casing-${i}`);
                 if (map.getSource(`active-segment-source-${i}`)) map.removeSource(`active-segment-source-${i}`);
@@ -2038,8 +2674,15 @@ const RoutePlanner = {
     // ------------------------------------------------------------------
     // Borra TODA la planificación: puntos, tramos, rutas, marcadores, línea de cursor, etiquetas y gráfica.
     clearAllPoints() {
+        this.routeStale = false;
         this.points = [];
         this.segments = [];
+        // Estado de la unión de tramos: una ruta nueva (importada, circular...) no hereda selección, elección ni 'Deshacer'
+        this.segSelectMode = false;
+        this.selectedSegs = new Set();
+        this.mergeChoice = null;
+        this._mergeUndo = null;
+        clearTimeout(this._mergeUndoTimer);
         this.markers.forEach(m => m.remove());
         this.markers = [];
         this.routesList = [];
@@ -2166,6 +2809,7 @@ const RoutePlanner = {
     // ------------------------------------------------------------------
     // Un marcador se puede arrastrar en escritorio siempre, y en móvil solo con la pantalla desbloqueada.
     isPointDraggingAllowed() {
+        if (this.statsManager && this.statsManager.isOpen) return; // edición congelada en modo análisis
         const isDesktopPointer = window.matchMedia && window.matchMedia('(pointer: fine)').matches;
         return isDesktopPointer ? true : Boolean(this.isTouchAddEnabled);
     },
@@ -2392,61 +3036,12 @@ const RoutePlanner = {
             return;
         }
 
+        const prevScroll = container.scrollTop; // se conserva al repintar (marcar casillas, unir...)
+        this.renderSegmentsToolbar(container);
+
         // Lista de perfiles del selector de cada tramo, agrupados. Al añadir un perfil nuevo hay que
         // añadirlo aquí (y en formatBRouterTime, updateDefaultProfileStatus y el HTML).
-        const profileGroups = [
-            {
-                label: "Senderismo",
-                options: [
-                    { value: "hiking-mountain", label: "Montaña estándar" },
-                    { value: "hiking-beta", label: "Senderos técnicos (Beta)" }
-                ]
-            },
-            {
-                label: "Trekking",
-                options: [
-                    { value: "trekking", label: "Estándar" },
-                    { value: "safety", label: "Seguro / Carril bici" },
-                    { value: "trekking-nosteps", label: "Sin escaleras" },
-                    { value: "trekking-steep", label: "Pendientes fuertes" },
-                    { value: "trekking-ignore-cr", label: "Ignorar rutas ciclistas" }
-                ]
-            },
-            {
-                label: "Bici de montaña y gravel",
-                options: [
-                    { value: "mtb", label: "MTB" },
-                    { value: "gravel", label: "Gravel" }
-                ]
-            },
-           {
-    label: "Ciclismo de carretera",
-    options: [
-        { value: "fastbike", label: "Carretera rápida estándar" },
-        { value: "fastbike-lowtraffic", label: "Carretera poco tráfico" },
-        { value: "fastbike-verylowtraffic", label: "Carretera tráfico muy bajo" },
-        { value: "shortest", label: "Carretera más corta" },
-        { value: "vm-forum-velomobile-schnell", label: "Velomóvil rápido" },
-        { value: "vm-forum-liegerad-schnell", label: "Bicicleta reclinada rápida" }
-    ]
-},
-
-            {
-                label: "Coche y ciclomotor",
-                options: [
-                    { value: "car-fast", label: "Coche rápido" },
-                    { value: "car-eco", label: "Coche económico" },
-                    { value: "car-vario", label: "Coche equilibrado" },
-                    { value: "moped", label: "Ciclomotor" }
-                ]
-            },
-            {
-                label: "Manual",
-                options: [
-                    { value: "manual-straight", label: "Punto a punto (Recto)" }
-                ]
-            }
-        ];
+        const profileGroups = this.getProfileGroups();
 
         this.segments.forEach((seg, index) => {
             const itemRow = document.createElement("div");
@@ -2496,6 +3091,18 @@ const RoutePlanner = {
                 }
             });
 
+            if (this.segSelectMode) {
+                const cb = document.createElement("input");
+                cb.type = "checkbox";
+                cb.checked = this.selectedSegs.has(index);
+                cb.style.cssText = "width: 18px; height: 18px; accent-color: #00e5ff; flex-shrink: 0; cursor: pointer;";
+                ['click', 'touchstart', 'pointerdown'].forEach(evt => cb.addEventListener(evt, (e) => e.stopPropagation()));
+                cb.addEventListener("change", () => {
+                    if (cb.checked) this.selectedSegs.add(index); else this.selectedSegs.delete(index);
+                    this.renderSegmentsListDrawer();
+                });
+                topRow.appendChild(cb);
+            }
             topRow.appendChild(badge);
             topRow.appendChild(nameInput);
             topRow.appendChild(colorInput);
@@ -2512,6 +3119,14 @@ const RoutePlanner = {
                 background: rgba(18,18,20,0.9); color: #00e5ff; border: 1px solid rgba(0,229,255,0.3);
                 border-radius: 6px; padding: 2px 6px; font-size: 0.75rem; outline: none; cursor: pointer;
             `;
+
+            if (seg.profile && !profileGroups.some(g => g.options.some(o => o.value === seg.profile))) {
+                const extra = document.createElement("option");
+                extra.value = seg.profile;
+                extra.innerText = this.getProfileLabel(seg.profile);
+                extra.selected = true;
+                profileSelect.appendChild(extra);
+            }
 
             profileGroups.forEach(group => {
                 const optGroup = document.createElement("optgroup");
@@ -2547,8 +3162,15 @@ const RoutePlanner = {
 
             itemRow.appendChild(topRow);
             itemRow.appendChild(bottomRow);
+            if (this.isSegmentLocked(index)) {
+                const lockNote = document.createElement("div");
+                lockNote.style.cssText = "font-size: 0.68rem; color: #8aa; padding-left: 2px;";
+                lockNote.innerText = "Tramo unido: trazado fijado";
+                itemRow.appendChild(lockNote);
+            }
             container.appendChild(itemRow);
         });
+        container.scrollTop = prevScroll;
     },
 
     // ------------------------------------------------------------------

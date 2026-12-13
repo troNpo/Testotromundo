@@ -5,6 +5,10 @@
 // MODAL (#export-config-modal) donde se elige formato, nombre del archivo, título, nombres de carpetas (KML/KMZ) y de
 // rutas, y si se incluyen las indicaciones de giro y los POIs. El botón final del modal depende de cuál se pulsó.
 // Todo se recuerda en localStorage; "Restablecer" vuelve a los valores por defecto.
+// Si el planificador tiene una ruta calculada, el modal ofrece además el interruptor "Informe PDF": junto al archivo se
+// genera el PDF de análisis de route-stats-manager.js (mapa, perfil y estadísticas). Para fotografiar el mapa se abre la
+// vista de análisis unos segundos y se vuelve a cerrar; después un cuadro "Archivos listos" permite Descargar ambos o
+// Compartir (el toque nuevo es necesario: iOS no deja compartir tras una espera larga).
 // Colores, grosores y borrado de puntos NO se tocan aquí (se gestionan en otros paneles de la app).
 // Los POIs los inyecta poi-manager.js (hookExporter) y usa RouteExporter.name("folderPois") como nombre de carpeta.
 // ==========================================
@@ -57,12 +61,12 @@ const RouteExporter = {
         folderPois: "Puntos de Interés (POIs)"
     },
     _names: null,
-    _override: null,   // { format, filename, turnSel } elegidos en el modal; getExportParams los consume una vez
+    _override: null,   // { format, filename, turnSel, pdf } elegidos en el modal; getExportParams los consume una vez
     _turnSel: null,    // { main: bool, alts: Set<índice> } rutas que llevan giros en esta exportación (null = todas)
 
     // Opciones (formato y qué contenido se incluye): también se recuerdan
     OPTS_KEY: "otromundo_export_opts_v1",
-    DEFAULT_OPTS: { format: "kml", includeTurns: true, includePois: true },
+    DEFAULT_OPTS: { format: "kml", includeTurns: true, includePois: true, includePdf: false },
     _opts: null,
 
     getOpts() {
@@ -75,6 +79,7 @@ const RouteExporter = {
                 if (["kml", "kmz", "gpx"].includes(saved.format)) o.format = saved.format;
                 if (typeof saved.includeTurns === "boolean") o.includeTurns = saved.includeTurns;
                 if (typeof saved.includePois === "boolean") o.includePois = saved.includePois;
+                if (typeof saved.includePdf === "boolean") o.includePdf = saved.includePdf;
             }
         } catch (e) {}
         this._opts = o;
@@ -86,6 +91,7 @@ const RouteExporter = {
         if (["kml", "kmz", "gpx"].includes(partial.format)) o.format = partial.format;
         if (typeof partial.includeTurns === "boolean") o.includeTurns = partial.includeTurns;
         if (typeof partial.includePois === "boolean") o.includePois = partial.includePois;
+        if (typeof partial.includePdf === "boolean") o.includePdf = partial.includePdf;
         this._opts = o;
         try { window.localStorage && localStorage.setItem(this.OPTS_KEY, JSON.stringify(o)); } catch (e) {}
     },
@@ -217,8 +223,9 @@ const RouteExporter = {
         const turnSel = chosen.turnSel || null;
         const format = chosen.format;
         const filename = this.sanitizeFilename(chosen.filename, format);
+        const pdf = Boolean(chosen.pdf);
 
-        return { planner: planner || {}, format, filename, turnSel };
+        return { planner: planner || {}, format, filename, turnSel, pdf };
     },
 
     // Carga JSZip priorizando copia local (para offline) con respaldo CDN
@@ -243,7 +250,7 @@ const RouteExporter = {
         const params = this.getExportParams();
         if (!params) return;
 
-        const { planner, format, filename, turnSel } = params;
+        const { planner, format, filename, turnSel, pdf } = params;
         this._turnSel = turnSel;
         let payload;
         let mimeType;
@@ -268,14 +275,135 @@ const RouteExporter = {
         }
         this._turnSel = null;
 
+        // Con informe PDF: se genera y se ofrecen los dos archivos juntos (si el PDF falla, sigue el flujo normal)
+        if (pdf) {
+            const done = await this.exportWithPdf({ planner, payload, mimeType, filename, share: openInOrux });
+            if (done) return;
+        }
+
         if (!openInOrux) {
             this.triggerBlobDownload(payload, filename, mimeType);
             document.getElementById("side-panel-planner-options")?.classList.remove("active");
-            this.showExportNotice(`Archivo ${filename} descargado`);
+            // Si se pidió el PDF y falló, el aviso lo dice (si no, este mensaje taparía el error)
+            const failNote = pdf ? this._pdfFailNote : "";
+            this.showExportNotice(`Archivo ${filename} descargado` + (failNote ? ` · ${failNote}` : ""), Boolean(failNote));
             return;
         }
 
         await this.shareTrackFile(payload, filename, mimeType);
+    },
+
+    // ==== 1d. INFORME PDF JUNTO AL ARCHIVO ====
+    // ¿Se puede generar el informe? Hace falta una ruta calculada y el gestor de análisis (route-stats-manager.js).
+    canExportPdf(planner) {
+        const rs = planner && planner.statsManager;
+        const cd = planner && planner.currentRouteData;
+        return Boolean(rs && typeof rs.buildPdfBlob === "function" && cd && Array.isArray(cd.coordinates) && cd.coordinates.length >= 2);
+    },
+
+    // Aviso que no desaparece solo (la generación del PDF tarda unos segundos). Devuelve una función que lo quita.
+    showExportBusy(message) {
+        document.getElementById("exporter-busy-toast")?.remove();
+        const toast = document.createElement("div");
+        toast.id = "exporter-busy-toast";
+        toast.style.cssText = "position:fixed; top:24px; left:50%; transform:translateX(-50%); background:rgba(18,18,20,0.96); color:#00e5ff; border:1.5px solid #00e5ff; border-radius:12px; padding:10px 18px; font-family:sans-serif; font-size:0.85rem; font-weight:bold; z-index:60000; box-shadow:0 8px 24px rgba(0,0,0,0.75); text-align:center; max-width:88vw; pointer-events:none;";
+        toast.innerText = message;
+        document.body.appendChild(toast);
+        return () => toast.remove();
+    },
+
+    // Genera el PDF y abre el cuadro "Archivos listos". Devuelve true si se encargó de la entrega y false si el PDF no
+    // se pudo crear (entonces executeExport entrega solo el archivo de ruta, como siempre).
+    async exportWithPdf({ planner, payload, mimeType, filename, share }) {
+        this._pdfFailNote = "";
+        if (!this.canExportPdf(planner)) {
+            this._pdfFailNote = "sin PDF: calcula la ruta primero";
+            if (share) this.showExportNotice("⚠️ No se pudo crear el PDF: calcula la ruta primero. Se entrega solo el archivo", true);
+            return false;
+        }
+        document.getElementById("side-panel-planner-options")?.classList.remove("active");
+        const stopBusy = this.showExportBusy("Generando informe PDF...");
+        let pdf;
+        try {
+            pdf = await planner.statsManager.buildPdfBlob();
+        } catch (err) {
+            console.error("Error generando el PDF:", err);
+            stopBusy();
+            this._pdfFailNote = `sin PDF: ${(err && err.message) || err}`;
+            if (share) this.showExportNotice(`⚠️ No se pudo crear el PDF (${(err && err.message) || err}). Se entrega solo el archivo`, true);
+            return false;
+        }
+        stopBusy();
+        const pdfName = filename.replace(/\.[^.]+$/, "") + ".pdf";
+        this.showFilesReadyModal({
+            share,
+            files: [
+                { blob: payload instanceof Blob ? payload : new Blob([payload], { type: mimeType }), name: filename, type: mimeType },
+                { blob: pdf.blob, name: pdfName, type: "application/pdf" }
+            ],
+            note: pdf.hasMapImage === false ? "El PDF lleva un croquis de la ruta porque no se pudo fotografiar el mapa." : ""
+        });
+        return true;
+    },
+
+    // Cuadro con los archivos ya preparados. La entrega ocurre en un toque nuevo del usuario (iOS lo exige para
+    // abrir la hoja de compartir). Si el dispositivo no puede compartir los dos a la vez, solo queda Descargar ambos.
+    showFilesReadyModal({ files, share = false, note = "" }) {
+        document.getElementById("export-ready-modal")?.remove();
+        const fileObjs = files.map(f => { try { return new File([f.blob], f.name, { type: f.type }); } catch (e) { return null; } });
+        const canShare = share && fileObjs.every(Boolean) && typeof navigator.share === "function" &&
+            typeof navigator.canShare === "function" && navigator.canShare({ files: fileObjs });
+        const kb = (b) => b.size >= 1048576 ? (b.size / 1048576).toFixed(1).replace(".", ",") + " MB" : Math.max(1, Math.round(b.size / 1024)) + " KB";
+
+        const h = (tag, css, text) => { const el = document.createElement(tag); if (css) el.style.cssText = css; if (text != null) el.textContent = text; return el; };
+        const overlay = h("div", "position:fixed; inset:0; z-index:59000; background:rgba(0,0,0,0.65); display:flex; align-items:center; justify-content:center; padding:10px; box-sizing:border-box;");
+        overlay.id = "export-ready-modal";
+        const box = h("div", "background:#121214; color:#eee; border:1.5px solid rgba(0,229,255,0.5); border-radius:16px; width:min(420px, 94vw); display:flex; flex-direction:column; gap:10px; padding:16px; box-sizing:border-box; box-shadow:0 18px 50px rgba(0,0,0,0.8); font-family:sans-serif;");
+        box.appendChild(h("div", "font-weight:bold; font-size:1rem; color:#fff;", "Archivos listos"));
+        files.forEach(f => box.appendChild(h("div", "font-size:0.82rem; color:#8fe; background:rgba(0,229,255,0.07); border:1px solid rgba(0,229,255,0.25); border-radius:8px; padding:7px 10px; word-break:break-all;", `${f.name}  ·  ${kb(f.blob)}`)));
+        const msg = h("div", "font-size:0.74rem; color:#9aa; min-height:1em;", note);
+        box.appendChild(msg);
+
+        const btnCss = (primary) => primary
+            ? "flex:1; background:#00e5ff; color:#121214; border:none; border-radius:10px; padding:11px; font-weight:bold; font-size:0.88rem; cursor:pointer;"
+            : "flex:1; background:transparent; color:#ddd; border:1px solid rgba(255,255,255,0.22); border-radius:10px; padding:10px; font-size:0.82rem; cursor:pointer;";
+        const row = h("div", "display:flex; gap:8px;");
+        const close = () => overlay.remove();
+        const downloadAll = () => {
+            files.forEach((f, i) => setTimeout(() => this.triggerBlobDownload(f.blob, f.name, f.type), i * 450));
+            this.showExportNotice(`Descargando ${files.map(f => f.name).join(" y ")}`);
+            document.getElementById("side-panel-planner-options")?.classList.remove("active");
+            setTimeout(close, 300);
+        };
+        if (canShare) {
+            const shareBtn = h("button", btnCss(true), "Compartir");
+            shareBtn.type = "button";
+            shareBtn.addEventListener("click", async () => {
+                try {
+                    await navigator.share({ files: fileObjs, title: files[0].name });
+                    close();
+                } catch (err) {
+                    if (err && err.name === "AbortError") return;
+                    console.warn("No se pudo compartir los archivos:", err);
+                    msg.textContent = "No se pudo abrir la hoja de compartir: usa Descargar ambos.";
+                }
+            });
+            row.appendChild(shareBtn);
+        } else if (share) {
+            msg.textContent = (note ? note + " " : "") + "Este dispositivo no puede compartir los dos archivos a la vez: se descargan.";
+        }
+        const dlBtn = h("button", btnCss(!canShare), "Descargar ambos");
+        dlBtn.type = "button";
+        dlBtn.addEventListener("click", downloadAll);
+        row.appendChild(dlBtn);
+        const closeBtn = h("button", btnCss(false), "Cerrar");
+        closeBtn.type = "button";
+        closeBtn.addEventListener("click", close);
+        row.appendChild(closeBtn);
+        box.appendChild(row);
+        overlay.appendChild(box);
+        overlay.addEventListener("click", (e) => { if (e.target === overlay) close(); });
+        document.body.appendChild(overlay);
     },
 
     async shareTrackFile(contentOrBlob, filename, mimeType) {
@@ -305,10 +433,12 @@ const RouteExporter = {
     // Recuento de lo que contendrá el archivo (para el resumen del modal)
     summarizeExport(planner) {
         const poiMgr = window.PoiManager || (typeof PoiManager !== "undefined" ? PoiManager : null);
-        const hasSegments = Array.isArray(planner.segments) && planner.segments.length > 0 && Array.isArray(planner.points) && planner.points.length >= 2;
+        const hasSegments = this.usableSegments(planner);
         let turns = 0;
         const routes = []; // rutas que tienen giros: { key, label, count }
+        const originalTrack = this.isOriginalTrack(planner);
         try {
+            if (originalTrack) throw new Error("track original: sin giros");
             const mainCount = this.extractRouteTurnHints(planner).length;
             if (mainCount > 0) routes.push({ key: "main", label: this.name("trackName") || "Ruta principal", count: mainCount });
             this.getAltRoutes(planner).forEach(({ route, idx }) => {
@@ -323,13 +453,77 @@ const RouteExporter = {
             pointsAll: wpAll,
             turns,
             routes,
+            originalTrack,
             alts: this.getAltRoutes(planner).length,
             pois: poiMgr && Array.isArray(poiMgr.pois) ? poiMgr.pois.length : 0
         };
     },
 
-    // Abre el modal. share=false -> botón final "Descargar"; share=true -> "Compartir".
+    // Punto de entrada de los botones Descargar / Compartir. Si hay un cálculo en curso o la ruta está desfasada
+    // (los últimos cambios no se calcularon: BRouter no respondió) pasa antes por un aviso; si no, abre el modal directo.
     openExportModal(share = false) {
+        const planner = window.RoutePlanner || (typeof RoutePlanner !== "undefined" ? RoutePlanner : null);
+        if (planner && ((planner._pendingCalcs || 0) > 0 || planner.routeStale)) {
+            this.gateStaleRoute(planner, share);
+            return;
+        }
+        this.buildExportModal(share);
+    },
+
+    async gateStaleRoute(planner, share) {
+        if ((planner._pendingCalcs || 0) > 0 && typeof planner.waitForCalc === "function") {
+            this.showExportNotice("Esperando a que termine el cálculo de la ruta...");
+            await planner.waitForCalc();
+        }
+        let retried = false;
+        while (planner.routeStale) {
+            const choice = await this.showStaleRouteModal(retried);
+            if (choice === "cancel") return;
+            if (choice === "anyway") break;
+            // 'refresh': recalcula con los puntos actuales y vuelve a comprobar
+            this.showExportNotice("Actualizando ruta...");
+            retried = true;
+            try { await planner.calcularRutaBRouter(); } catch (e) { console.warn("Recalcular desde exportar:", e); }
+            if (typeof planner.waitForCalc === "function") await planner.waitForCalc();
+        }
+        this.buildExportModal(share);
+    },
+
+    // Modal de aviso. Devuelve una promesa con 'refresh' | 'anyway' | 'cancel'.
+    showStaleRouteModal(retried = false) {
+        return new Promise((resolve) => {
+            document.getElementById("export-stale-modal")?.remove();
+            const done = (v) => { overlay.remove(); document.removeEventListener("keydown", onKey, true); resolve(v); };
+            const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); done("cancel"); } };
+            const mk = (label, v, css) => { const b = document.createElement("button"); b.type = "button"; b.textContent = label; b.style.cssText = css; b.addEventListener("click", () => done(v)); return b; };
+            const box = document.createElement("div");
+            box.style.cssText = "background:#121214; color:#eee; border:1.5px solid rgba(255,193,7,0.55); border-radius:16px; width:min(420px, 94vw); box-shadow:0 18px 50px rgba(0,0,0,0.8); font-family:sans-serif; padding:16px;";
+            const title = document.createElement("div");
+            title.style.cssText = "font-weight:bold; font-size:1rem; color:#ffd479; margin-bottom:8px;";
+            title.textContent = "La ruta no está actualizada";
+            const msg = document.createElement("div");
+            msg.style.cssText = "font-size:0.84rem; line-height:1.5; color:#ddd;";
+            msg.textContent = (retried ? "BRouter sigue sin responder. " : "Tus últimos cambios no se han podido calcular (BRouter no respondió). ")
+                + "Si exportas ahora, el archivo llevará la última ruta calculada, que puede no coincidir con tus puntos, y sin rutas alternativas.";
+            const row1 = document.createElement("div");
+            row1.style.cssText = "display:flex; flex-direction:column; gap:8px; margin-top:14px;";
+            row1.append(
+                mk("Actualizar ahora", "refresh", "background:#00e5ff; color:#121214; border:none; border-radius:10px; padding:11px; font-weight:bold; font-size:0.88rem; cursor:pointer;"),
+                mk("Exportar de todos modos", "anyway", "background:transparent; color:#ffd479; border:1px solid rgba(255,193,7,0.5); border-radius:10px; padding:10px; font-size:0.82rem; cursor:pointer;"),
+                mk("Cancelar", "cancel", "background:transparent; color:#ddd; border:1px solid rgba(255,255,255,0.22); border-radius:10px; padding:10px; font-size:0.82rem; cursor:pointer;"));
+            box.append(title, msg, row1);
+            const overlay = document.createElement("div");
+            overlay.id = "export-stale-modal";
+            overlay.style.cssText = "position:fixed; inset:0; z-index:59500; background:rgba(0,0,0,0.65); display:flex; align-items:center; justify-content:center; padding:10px; box-sizing:border-box;";
+            overlay.addEventListener("click", (e) => { if (e.target === overlay) done("cancel"); });
+            overlay.appendChild(box);
+            document.body.appendChild(overlay);
+            document.addEventListener("keydown", onKey, true);
+        });
+    },
+
+    // Construye y abre el modal de exportación. share=false -> botón final "Descargar"; share=true -> "Compartir".
+    buildExportModal(share = false) {
         document.getElementById("export-config-modal")?.remove();
         const planner = window.RoutePlanner || (typeof RoutePlanner !== "undefined" ? RoutePlanner : null) || {};
         const sum = this.summarizeExport(planner);
@@ -383,8 +577,11 @@ const RouteExporter = {
         };
         const turnsSw = mkSwitch(opts.includeTurns);
         const poisSw = mkSwitch(opts.includePois);
+        const pdfOk = this.canExportPdf(planner);
+        const pdfSw = mkSwitch(pdfOk && opts.includePdf);
         const turnsCheck = turnsSw.input;
         const poisCheck = poisSw.input;
+        const pdfCheck = pdfSw.input;
         const rowCss = "display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:10px; padding:9px 11px; background:rgba(255,255,255,0.04); border:1px solid rgba(255,255,255,0.1); border-radius:10px; cursor:pointer;";
         const mkRow = (sw, titleEl, hint) => h("label", { style: rowCss },
             h("span", { style: "display:flex; flex-direction:column; gap:2px; min-width:0;" }, titleEl, h("span", { style: "font-size:0.7rem; color:#999;", text: hint })),
@@ -393,6 +590,10 @@ const RouteExporter = {
         const poisTitle = h("span", { style: "font-size:0.85rem; color:#eee; font-weight:bold;" });
         const turnsRow = mkRow(turnsSw, turnsTitle, "Giros de BRouter con su icono");
         const poisRow = mkRow(poisSw, poisTitle, "Tus POIs como marcas con icono");
+        const pdfTitle = h("span", { style: "font-size:0.85rem; color:#eee; font-weight:bold;", text: "Informe PDF" });
+        const pdfRow = mkRow(pdfSw, pdfTitle, "Mapa, perfil de altitud y estadísticas (2 páginas A4)");
+        const pdfNote = h("div", { style: "margin:8px 0 0; padding:8px 10px; font-size:0.72rem; line-height:1.4; color:#cfd8dc; background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.12); border-radius:8px;",
+            text: "Para fotografiar el mapa se abrirá unos segundos la vista de análisis. Después podrás descargar o compartir el archivo y el PDF juntos." });
 
         const summaryEl = h("div", { style: "font-size:0.76rem; color:#8fe; background:rgba(0,229,255,0.07); border:1px solid rgba(0,229,255,0.25); border-radius:8px; padding:8px 10px; margin-top:14px; line-height:1.45;" });
         const sectionTitle = (t) => h("div", { style: "font-size:0.78rem; font-weight:bold; color:#00e5ff; margin-top:16px; padding-top:12px; border-top:1px solid rgba(255,255,255,0.08);", text: t });
@@ -413,17 +614,27 @@ const RouteExporter = {
         const turnRoutesBox = h("div", { style: "margin:6px 0 0 12px; padding-left:10px; border-left:2px solid rgba(0,229,255,0.35);" },
             h("div", { style: "font-size:0.7rem; color:#999; margin:6px 0 2px;", text: "Rutas con indicaciones de giro" }),
             ...routeSwitches.map((r, i) => h("label", { style: "display:flex; align-items:center; justify-content:space-between; gap:10px; padding:7px 0; cursor:pointer;" }, routeTitles[i], r.sw.track)));
-        const contenidoSec = h("div", {}, sectionTitle("Contenido"), turnsRow, turnRoutesBox, poisRow);
+        // Aviso solo en GPX con giros de alternativas: GPX no tiene carpetas ni enlaza un giro con su traza
+        const gpxNote = h("div", { style: "margin:8px 0 0; padding:8px 10px; font-size:0.72rem; line-height:1.4; color:#ffd479; background:rgba(255,193,7,0.08); border:1px solid rgba(255,193,7,0.3); border-radius:8px;",
+            text: "GPX no permite agrupar los giros por ruta: se ven todos juntos en el mapa (los de cada alternativa llevan su nombre delante). Para tenerlos separados por ruta, usa KMZ o KML." });
+        const originalNote = h("div", { style: "margin:10px 0 0; padding:8px 10px; font-size:0.72rem; line-height:1.4; color:#cfd8dc; background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.12); border-radius:8px;",
+            text: "Track original: no incluye indicaciones de giro, porque el trazado sigue la geometría de tu archivo y no la de BRouter." });
+        const contenidoSec = h("div", {}, sectionTitle("Contenido"), turnsRow, turnRoutesBox, gpxNote, originalNote, poisRow, pdfRow, pdfNote);
+        let lastFormat = null; // para fijar el valor por defecto de los interruptores solo al cambiar de formato
+        const applyRouteDefaults = (f) => routeSwitches.forEach(r => { r.sw.input.checked = r.key === "main" || f !== "gpx"; });
 
         const show = (el, on, display = "") => { el.style.display = on ? display : "none"; };
         const refresh = () => {
             const f = formatSel.value;
             const isGpx = f === "gpx";
+            // Al elegir (o abrir con) GPX los giros de las alternativas empiezan desactivados; en KML/KMZ, activados
+            if (f !== lastFormat) { lastFormat = f; applyRouteDefaults(f); }
             // Giros que irán en el archivo: solo los de las rutas marcadas
             const turnsOn = turnsCheck.checked && sum.turns > 0;
             const turnsSelCount = !turnsOn ? 0 : (routeSwitches.length ? routeSwitches.reduce((a, r) => a + (r.sw.input.checked ? r.count : 0), 0) : sum.turns);
             routeSwitches.forEach(r => r.sw.sync());
             show(turnRoutesBox, turnsOn && routeSwitches.length >= 2);
+            show(gpxNote, isGpx && turnsOn && sum.routes.some(r => r.key !== "main"));
             const poisOn = poisCheck.checked && sum.pois > 0;
             // Puntos de ruta que irán como waypoint: los que no son POI (si los POIs se exportan)
             const wp = poisOn ? this.countPureWaypoints(planner) : sum.pointsAll;
@@ -440,8 +651,11 @@ const RouteExporter = {
             show(carpetasSec, !isGpx && (sum.track || wp > 0 || turnsSelCount > 0 || sum.alts > 0 || poisOn));
             show(turnsRow, sum.turns > 0, "flex");
             show(poisRow, sum.pois > 0, "flex");
-            turnsSw.sync(); poisSw.sync();
-            show(contenidoSec, sum.turns > 0 || sum.pois > 0);
+            turnsSw.sync(); poisSw.sync(); pdfSw.sync();
+            show(pdfRow, pdfOk, "flex");
+            show(pdfNote, pdfOk && pdfCheck.checked);
+            show(originalNote, sum.originalTrack);
+            show(contenidoSec, sum.turns > 0 || sum.pois > 0 || sum.originalTrack || pdfOk);
             turnsTitle.textContent = `Indicaciones de giro (${sum.turns})`;
             poisTitle.textContent = `POIs guardados (${sum.pois})`;
             const parts = [];
@@ -450,6 +664,7 @@ const RouteExporter = {
             if (turnsSelCount) parts.push(`${turnsSelCount} giros`);
             if (sum.alts) parts.push(`${sum.alts} alternativa${sum.alts === 1 ? "" : "s"}`);
             if (poisOn) parts.push(`${sum.pois} POI${sum.pois === 1 ? "" : "s"}`);
+            if (pdfOk && pdfCheck.checked) parts.push("informe PDF");
             summaryEl.textContent = `Se generará ${this.sanitizeFilename(fileInput.value, f)}: ` + (parts.length ? parts.join(" · ") : "sin contenido");
         };
 
@@ -461,7 +676,7 @@ const RouteExporter = {
             Object.keys(fields).forEach(k => { partial[k] = fields[k].input.value; });
             this.setNames(partial);
             const f = formatSel.value;
-            this.setOpts({ format: f, includeTurns: turnsCheck.checked, includePois: poisCheck.checked });
+            this.setOpts({ format: f, includeTurns: turnsCheck.checked, includePois: poisCheck.checked, includePdf: pdfCheck.checked });
             // Selección de rutas con giros (null = todas); no se recuerda entre sesiones, siempre empieza con todas marcadas
             let turnSel = null;
             if (routeSwitches.length >= 2) {
@@ -471,7 +686,7 @@ const RouteExporter = {
                     else if (r.sw.input.checked) turnSel.alts.add(r.key);
                 });
             }
-            this._override = { format: f, filename: this.sanitizeFilename(fileInput.value, f), turnSel };
+            this._override = { format: f, filename: this.sanitizeFilename(fileInput.value, f), turnSel, pdf: pdfOk && pdfCheck.checked };
             close();
             await this.executeExport(share);
         };
@@ -488,8 +703,8 @@ const RouteExporter = {
                 btn("Restablecer", () => {
                     Object.keys(fields).forEach(k => { fields[k].input.value = ""; });
                     fileInput.value = "otromundo_ruta";
-                    turnsCheck.checked = true; poisCheck.checked = true;
-                    routeSwitches.forEach(r => { r.sw.input.checked = true; });
+                    turnsCheck.checked = true; poisCheck.checked = true; pdfCheck.checked = false;
+                    applyRouteDefaults(formatSel.value);
                     refresh();
                 }, secCss),
                 btn("Cancelar", close, secCss)));
@@ -706,8 +921,15 @@ const RouteExporter = {
             });
     },
 
+    // ¿La ruta procede de un track importado en modo 'Track Original'? Su geometría es la del archivo, no la de BRouter,
+    // así que no hay indicaciones de giro fiables que exportar.
+    isOriginalTrack(planner) {
+        return Array.isArray(planner?.segments) && planner.segments.some(s => s && s.profile === "original-track");
+    },
+
     // Giros de la ruta principal en esta exportación (respeta el interruptor global y la selección por ruta)
     getMainTurns(planner) {
+        if (this.isOriginalTrack(planner)) return [];
         if (!this.includeTurnIndicators()) return [];
         if (this._turnSel && !this._turnSel.main) return [];
         return this.extractRouteTurnHints(planner);
@@ -780,7 +1002,8 @@ const RouteExporter = {
     },
 
     getAltRoutes(planner) {
-        if (planner.altRoutesStale) return [];
+        // Con la ruta desfasada (cálculo fallido o en curso) las alternativas no corresponden a los puntos actuales
+        if (planner.altRoutesStale || planner.routeStale) return [];
         const activeRouteIdx = planner.currentRouteIndex || 0;
         if (!Array.isArray(planner.routesList)) return [];
 
@@ -791,6 +1014,32 @@ const RouteExporter = {
                 Array.isArray(item.route?.coordinates) &&
                 item.route.coordinates.length >= 2
             );
+    },
+
+    // ¿Se puede construir la traza principal a partir de planner.segments?
+    // Solo si cada tramo trae su propia traza y, unidas, coinciden con la ruta que el planificador dibuja
+    // (currentRouteData). Con rutas alternativas (BRouter pide la ruta completa) los tramos no se rellenan o quedan
+    // obsoletos: usarlos dibujaba líneas rectas entre puntos. En ese caso se exporta currentRouteData tal cual.
+    usableSegments(planner) {
+        if (!Array.isArray(planner.segments) || planner.segments.length === 0) return false;
+        if (!Array.isArray(planner.points) || planner.points.length < 2) return false;
+        const route = this.getFallbackTrackCoords(planner);
+        if (route.length < 2) return true; // aún sin ruta calculada: solo puntos (líneas rectas entre ellos)
+
+        const n = planner.points.length - 1;
+        if (planner.segments.length < n) return false;
+        let total = 0;
+        for (let i = 0; i < n; i++) {
+            const c = planner.segments[i]?.coordinates;
+            if (!Array.isArray(c) || c.length < 2) return false;
+            total += c.length - (i > 0 ? 1 : 0);
+        }
+        if (total !== route.length) return false;
+
+        const same = (a, b) => Array.isArray(a) && Array.isArray(b) && Math.abs(a[0] - b[0]) < 1e-6 && Math.abs(a[1] - b[1]) < 1e-6;
+        const firstSeg = planner.segments[0].coordinates;
+        const lastSeg = planner.segments[n - 1].coordinates;
+        return same(firstSeg[0], route[0]) && same(lastSeg[lastSeg.length - 1], route[route.length - 1]);
     },
 
     getFallbackTrackCoords(planner) {
@@ -840,7 +1089,7 @@ const RouteExporter = {
 
     buildKmlHierarchical(filename, planner, isKmz = false) {
         const docTitle = filename.replace(/\.(kml|kmz)$/i, '');
-        const hasSegments = Array.isArray(planner.segments) && planner.segments.length > 0 && Array.isArray(planner.points) && planner.points.length >= 2;
+        const hasSegments = this.usableSegments(planner);
         const fallbackCoords = !hasSegments ? this.getFallbackTrackCoords(planner) : [];
         const altRoutes = this.getAltRoutes(planner);
 
@@ -1064,7 +1313,7 @@ const RouteExporter = {
         const fileTitle = filename.replace(/\.gpx$/i, '');
         const trackTitle = this.name("trackName") || fileTitle;
         const documentTitle = this.name("docTitle") || fileTitle;
-        const hasSegments = Array.isArray(planner.segments) && planner.segments.length > 0 && Array.isArray(planner.points) && planner.points.length >= 2;
+        const hasSegments = this.usableSegments(planner);
         const fallbackCoords = !hasSegments ? this.getFallbackTrackCoords(planner) : [];
 
         let gpx = `<?xml version="1.0" encoding="UTF-8"?>\n`;
